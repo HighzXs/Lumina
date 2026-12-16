@@ -9,7 +9,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 - `config.rs` - le/grava `settings.txt` (`get/set/flag/number`) e todos os getters das opcoes.
 - `settings.rs` - janela de Configuracoes (paginas Dock, Aparencia, Animacoes, Barra do topo, Geral).
 - `i18n.rs` + `locales/*.tsv` - traducao embutida (chave = texto em portugues).
-- `log.rs` - `%APPDATA%\ArcDockWin\arcdockwin.log` (gira para `.old.log` acima de 64 KB).
+- `log.rs` - `%APPDATA%\Lumina\lumina.log` (gira para `.old.log` acima de 64 KB).
 - `guard.rs`, `update.rs` - vigia e atualizador (ver [[01-Arquitetura]]).
 - `taskbar.rs` - esconde/restaura a barra de tarefas do Windows.
 

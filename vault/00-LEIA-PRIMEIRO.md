@@ -3,8 +3,8 @@
 Este e um cofre Obsidian (so markdown com `[[links]]`). Abra a pasta `vault/` no Obsidian ou leia na ordem.
 
 ## O que e este projeto
-**ArcDockWin (versao modificada)**: dock + barra de menus estilo macOS para Windows 11, escrito em **Rust**
-(Win32 + Windows.UI.Composition + GDI, sem runtime, um unico `arcdockwin.exe`). O original e do projeto
+**Lumina** (fork do ArcDockWin): dock + barra de menus estilo macOS para Windows 11, escrito em **Rust**
+(Win32 + Windows.UI.Composition + GDI, sem runtime, um unico `lumina.exe`). O original e do projeto
 open source ArcDockWin (licenca MIT, arquivo `LICENSE`). Esta copia tem muitas modificacoes feitas com o
 dono para ficar **fluida (60 fps reais)** e bonita.
 

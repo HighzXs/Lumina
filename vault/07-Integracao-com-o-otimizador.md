@@ -5,7 +5,7 @@ encaixe e perguntas para nao supor nada.
 
 ## Perguntas para o dono antes de mexer
 1. O otimizador e em que linguagem/stack? Roda como processo, servico ou app com UI?
-2. Integrar = (a) embutir o codigo Rust no otimizador, (b) o otimizador instala/inicia/configura o `arcdockwin.exe`,
+2. Integrar = (a) embutir o codigo Rust no otimizador, (b) o otimizador instala/inicia/configura o `lumina.exe`,
    ou (c) extrair so tecnicas (ex.: pacing por vblank, pool, thread de animacao) para o codigo dele?
 3. O dock continua um app separado (com o vigia) ou vira modulo do otimizador?
 4. O otimizador desliga "Efeitos de transparencia" ou animacoes do Windows? Isso quebra o vidro padrao
@@ -13,7 +13,7 @@ encaixe e perguntas para nao supor nada.
 5. Licenca: o projeto e MIT (`LICENSE`); manter o aviso.
 
 ## Pontos de encaixe prontos
-- **Configuracao por arquivo**: tudo se controla por `%APPDATA%\ArcDockWin\settings.txt` ([[05-Configuracao-e-arquivos]]);
+- **Configuracao por arquivo**: tudo se controla por `%APPDATA%\Lumina\settings.txt` ([[05-Configuracao-e-arquivos]]);
   um otimizador pode escrever `light_anim=1`, `autostart=1`, `auto_update=0`, `own_blur`, etc. **O app so le
   `settings.txt` no inicio (cache em memoria): para aplicar, reinicie o dock** (ou use a janela de Configuracoes).
 - **Executavel**: unico e portatil; `Instalar.bat` mostra o procedimento de instalacao.

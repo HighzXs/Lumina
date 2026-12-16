@@ -32,7 +32,7 @@ Configuracoes -> Animacoes -> "Modo leve" (`light_anim=1`): sem desfoque de movi
 um quadro sim, um nao. Medido: normal 14,1 ms/quadro, leve 6,6 ms (janela 1000x700).
 
 ## Como medir
-- Linhas `anim ...` no `arcdockwin.log`, ex.: `anim abrir: 21 quadros em 466 ms (45/s; tela 60 Hz), desenho medio 9.4 ms, ... intervalos [..]`.
+- Linhas `anim ...` no `lumina.log`, ex.: `anim abrir: 21 quadros em 466 ms (45/s; tela 60 Hz), desenho medio 9.4 ms, ... intervalos [..]`.
 - Benchmarks (release): `cargo test --release bench_ -- --ignored --nocapture --test-threads=1`
   (`bench_morph`, `bench_present`, `bench_parts`). `bench_present` (janela 1600x900): 25 -> 58 quadros/s normal, 35 -> 61 leve.
 - Problema restante (aceito): as vezes um quadro de 33 ms no 2o quadro do minimizar (~3 em 20).
