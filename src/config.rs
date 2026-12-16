@@ -1,4 +1,4 @@
-//! Opções da janela de Configurações: `%APPDATA%\ArcDockWin\settings.txt` com linhas
+//! Opções da janela de Configurações: `%APPDATA%\Lumina\settings.txt` com linhas
 //! `chave=valor`, lido uma vez e guardado em memória. Sem o arquivo (ou sem a chave), vale o
 //! padrão, que é o comportamento de antes das Configurações.
 

@@ -1,5 +1,5 @@
 //! Perfil da animação "Bloco", editável nas Configurações (Animações → Editor). Arquivo
-//! `%APPDATA%\ArcDockWin\anim_custom.txt` com linhas `chave=valor`. A forma e o tempo da
+//! `%APPDATA%\Lumina\anim_custom.txt` com linhas `chave=valor`. A forma e o tempo da
 //! animação de verdade (`minimize.rs`) e da prévia (`settings.rs`) saem daqui.
 
 use std::sync::Mutex;
@@ -131,7 +131,7 @@ fn parse(text: &str) -> Profile {
 }
 
 // --- Predefinições com nome ----------------------------------------------------------------
-// `%APPDATA%\ArcDockWin\anim_presets.txt`: cada uma começa com `[nome]` e segue com as linhas
+// `%APPDATA%\Lumina\anim_presets.txt`: cada uma começa com `[nome]` e segue com as linhas
 // do perfil.
 
 fn presets_path() -> std::path::PathBuf {

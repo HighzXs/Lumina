@@ -1,4 +1,4 @@
-//! Cores dos apps guardadas em SQLite (`%APPDATA%\ArcDockWin\colors.db`), usando o SQLite
+//! Cores dos apps guardadas em SQLite (`%APPDATA%\Lumina\colors.db`), usando o SQLite
 //! que vem com o Windows (winsqlite3.dll): sem crate nem binário extra.
 //!
 //! Tabela `colors(app TEXT PRIMARY KEY, color TEXT)`: `app` é o nome do exe em minúsculas
@@ -58,7 +58,7 @@ thread_local! {
 }
 
 fn open() -> Option<Db> {
-    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("ArcDockWin");
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("Lumina");
     let _ = std::fs::create_dir_all(&dir);
     let path = CString::new(dir.join("colors.db").to_str()?).ok()?;
     let mut db = std::ptr::null_mut();

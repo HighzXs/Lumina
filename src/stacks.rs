@@ -257,7 +257,7 @@ impl PanelContent for Pile {
         if n == 0 {
             out.push(Widget::Text("A pasta está vazia.".into()));
         } else {
-            out.push(Widget::List { items, rows: VISIBLE.min(n), selected: None, scroll, big: false });
+            out.push(Widget::List { items, rows: VISIBLE.min(n), selected: None, scroll, big: false, offset: 0.0 });
         }
         out.push(Widget::Separator);
         out.push(Widget::Row { id: EXPLORER, glyph: Some(0xE838), text: "Abrir no Explorador".into(), sub: None, selected: false });

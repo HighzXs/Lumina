@@ -1,13 +1,13 @@
-//! Diário curto de início e saída do dock em `%APPDATA%\ArcDockWin\arcdockwin.log`: quando o
+//! Diário curto de início e saída do dock em `%APPDATA%\Lumina\lumina.log`: quando o
 //! dock some sozinho, diz quem pediu a saída (menu, WM_CLOSE de fora, fim de sessão...) ou se
-//! ele travou. Passando de 64 KB, o arquivo vira `arcdockwin.old.log` e recomeça.
+//! ele travou. Passando de 64 KB, o arquivo vira `lumina.old.log` e recomeça.
 
 use std::io::Write;
 
 const MAX_BYTES: u64 = 64 * 1024;
 
 fn path() -> std::path::PathBuf {
-    crate::apps::config_path().with_file_name("arcdockwin.log")
+    crate::apps::config_path().with_file_name("lumina.log")
 }
 
 /// Uma linha com data, hora e o PID deste processo.
@@ -22,9 +22,9 @@ pub fn line(text: &str) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // Passou do limite: o atual vira `arcdockwin.old.log` (o anterior a ele sai) e recomeça.
+    // Passou do limite: o atual vira `lumina.old.log` (o anterior a ele sai) e recomeça.
     if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) {
-        let _ = std::fs::rename(&p, p.with_file_name("arcdockwin.old.log"));
+        let _ = std::fs::rename(&p, p.with_file_name("lumina.old.log"));
     }
     let file = std::fs::OpenOptions::new().create(true).append(true).open(&p);
     if let Ok(mut f) = file {

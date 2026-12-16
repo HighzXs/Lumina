@@ -61,7 +61,7 @@ pub struct App {
 pub const SEP_LINE: &str = "---";
 
 const DEFAULT_CONFIG: &str = "\
-# ArcDockWin - apps fixados no dock
+# Lumina - apps fixados no dock
 # Um caminho de .exe por linha (ou shell:AppsFolder\\<id> para apps da Store).
 # Linhas começando com # são ignoradas. Uma linha --- põe um separador depois do app de cima.
 C:\\Windows\\explorer.exe
@@ -71,7 +71,7 @@ C:\\Windows\\System32\\notepad.exe
 
 pub fn config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
-    base.join("ArcDockWin").join("pinned.txt")
+    base.join("Lumina").join("pinned.txt")
 }
 
 pub fn load_pinned(icon_size: i32) -> Vec<App> {

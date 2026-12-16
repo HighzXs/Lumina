@@ -105,7 +105,7 @@ const MENU_SEP: usize = 10;
 const MENU_WINDOW: usize = 100;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Abre/fecha o lançador. Mandada de fora (atalho do AutoHotkey) para a janela do dock
-/// (classe `ArcDockWin`): `PostMessage 0x8032`.
+/// (classe `Lumina`): `PostMessage 0x8032`.
 pub const WM_LAUNCHER: u32 = WM_APP + 50;
 /// Aviso do shell: a Lixeira mudou (stacks::watch_trash).
 const WM_TRASH: u32 = WM_APP + 51;
@@ -1107,8 +1107,8 @@ unsafe fn create_dock(monitor: HMONITOR, bounds: RECT, primary: bool) -> Option<
         let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
         let glass = CreateWindowExW(
             ex | WS_EX_NOREDIRECTIONBITMAP,
-            w!("ArcDockWinGlass"),
-            w!("ArcDockWinGlass"),
+            w!("LuminaGlass"),
+            w!("LuminaGlass"),
             WS_POPUP,
             bounds.left,
             bounds.bottom - 1,
@@ -1122,8 +1122,8 @@ unsafe fn create_dock(monitor: HMONITOR, bounds: RECT, primary: bool) -> Option<
         .ok()?;
         let hwnd = match CreateWindowExW(
             ex | WS_EX_LAYERED,
-            w!("ArcDockWin"),
-            w!("ArcDockWin"),
+            w!("Lumina"),
+            w!("Lumina"),
             WS_POPUP,
             bounds.left,
             bounds.bottom - 1,
@@ -1244,7 +1244,7 @@ pub fn autostart() {
     let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
     if !config::autostart() {
         unsafe {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("ArcDockWin"));
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("Lumina"));
         }
         return;
     }
@@ -1256,7 +1256,7 @@ pub fn autostart() {
         let same = RegGetValueW(
             HKEY_CURRENT_USER,
             key,
-            w!("ArcDockWin"),
+            w!("Lumina"),
             windows::Win32::System::Registry::RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut c_void),
@@ -1268,7 +1268,7 @@ pub fn autostart() {
             let _ = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 key,
-                w!("ArcDockWin"),
+                w!("Lumina"),
                 REG_SZ.0,
                 Some(value.as_ptr() as *const c_void),
                 (value.len() * 2) as u32,
@@ -1410,13 +1410,13 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         if matches!(update::status(), update::Status::Available(_)) {
-            let text = HSTRING::from(crate::i18n::tr("Atualizar o ArcDockWin"));
+            let text = HSTRING::from(crate::i18n::tr("Atualizar o Lumina"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, &text);
         }
         let settings = HSTRING::from(crate::i18n::tr("Configurações…"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &settings);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let quit = HSTRING::from(crate::i18n::tr("Sair do ArcDockWin"));
+        let quit = HSTRING::from(crate::i18n::tr("Sair do Lumina"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &quit);
 
         let (pt, align) = match anchor {
@@ -1521,6 +1521,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DOCK_LIFT => {
                 with_docks(|dock| dock.set_lift(wp.0 != 0));
+                LRESULT(0)
+            }
+            launcher::WM_ICONS => {
+                launcher::icons_arrived();
+                panel::notify(msg, wp.0);
                 LRESULT(0)
             }
             update::WM_UPDATE => {
@@ -1838,7 +1843,7 @@ fn main() -> windows::core::Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         // Uma cópia só.
-        let _single = windows::Win32::System::Threading::CreateMutexW(None, true, w!("ArcDockWin.Single"))?;
+        let _single = windows::Win32::System::Threading::CreateMutexW(None, true, w!("Lumina.Single"))?;
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             log::line("outra cópia já está aberta: esta sai");
             return Ok(());
@@ -1846,8 +1851,8 @@ fn main() -> windows::core::Result<()> {
         log::line(&format!("início (versão {})", env!("CARGO_PKG_VERSION")));
 
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
-        register(hinst, w!("ArcDockWinGlass"), Some(glass_proc))?;
-        register(hinst, w!("ArcDockWin"), Some(wndproc))?;
+        register(hinst, w!("LuminaGlass"), Some(glass_proc))?;
+        register(hinst, w!("Lumina"), Some(wndproc))?;
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         guard::spawn();

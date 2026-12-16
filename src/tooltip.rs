@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 use windows_numerics::Vector2;
 
-const CLASS: windows::core::PCWSTR = w!("ArcDockWinTooltip");
+const CLASS: windows::core::PCWSTR = w!("LuminaTooltip");
 const FONT: f32 = 13.0;
 const PAD_X: f32 = 10.0;
 const BOX_H: f32 = 26.0;
@@ -76,8 +76,8 @@ fn ensure() -> Option<HWND> {
         // Classe do vidro registrada pelo dock: sem superfície GDI, o conteúdo vem da composição.
         let glass = CreateWindowExW(
             WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-            w!("ArcDockWinGlass"),
-            w!("ArcDockWin Tooltip Glass"),
+            w!("LuminaGlass"),
+            w!("Lumina Tooltip Glass"),
             WS_POPUP,
             0,
             0,
@@ -92,7 +92,7 @@ fn ensure() -> Option<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             CLASS,
-            w!("ArcDockWin Tooltip"),
+            w!("Lumina Tooltip"),
             WS_POPUP,
             0,
             0,

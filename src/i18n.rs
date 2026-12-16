@@ -9,7 +9,7 @@ static USE_TRADITIONAL_CHINESE: AtomicBool = AtomicBool::new(false);
 static USE_ENGLISH: AtomicBool = AtomicBool::new(false);
 
 fn is_chinese_ui(language_id: u16) -> bool {
-    // Windows LANGID primary-language bits. ArcDockWin currently ships a Traditional Chinese
+    // Windows LANGID primary-language bits. Lumina currently ships a Traditional Chinese
     // pack, so Chinese UI languages use zh-TW wording and other languages keep the source text.
     language_id & 0x03ff == 0x0004
 }

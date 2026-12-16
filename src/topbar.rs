@@ -1720,11 +1720,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 panel::notify(msg, wp.0);
                 LRESULT(0)
             }
-            crate::launcher::WM_ICONS => {
-                crate::launcher::icons_arrived();
-                panel::notify(msg, wp.0);
-                LRESULT(0)
-            }
             crate::bluetooth::WM_BT_RADIO
             | crate::bluetooth::WM_BT_PANEL
             | crate::wifi::WM_WIFI => {
@@ -1825,8 +1820,8 @@ unsafe fn new_windows() -> Option<(HWND, HWND)> {
         // Vidro: sem superfície GDI, o conteúdo vem só da composição (glass.rs).
         let glass = CreateWindowExW(
             ex | WS_EX_NOREDIRECTIONBITMAP,
-            w!("ArcDockWinGlass"),
-            w!("ArcDockWinTopbarGlass"),
+            w!("LuminaGlass"),
+            w!("LuminaTopbarGlass"),
             WS_POPUP,
             0,
             0,
@@ -1839,7 +1834,7 @@ unsafe fn new_windows() -> Option<(HWND, HWND)> {
         )
         .ok()?;
         // Conteúdo: janela em camadas, "dona" pelo vidro para ficar sempre à frente dele.
-        let class = w!("ArcDockWinTopbar");
+        let class = w!("LuminaTopbar");
         let Ok(hwnd) =
             CreateWindowExW(ex | WS_EX_LAYERED, class, class, WS_POPUP, 0, 0, 0, 0, Some(glass), None, Some(hinst), None)
         else {
@@ -1956,7 +1951,7 @@ pub fn create() {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: module.into(),
-            lpszClassName: w!("ArcDockWinTopbar"),
+            lpszClassName: w!("LuminaTopbar"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };

@@ -1,4 +1,4 @@
-//! Janela de Configurações do ArcDockWin: janela normal do Windows (barra de título, Alt+Tab,
+//! Janela de Configurações do Lumina: janela normal do Windows (barra de título, Alt+Tab,
 //! ícone no dock) com fundo Mica, barra lateral de seções e cartões à direita. O desenho usa
 //! o mesmo kit dos painéis (`panel.rs`): paleta, texto, interruptor e controle deslizante.
 //! As opções ficam em `config.rs` (a animação em `animcfg.rs`) e valem na hora.
@@ -40,7 +40,7 @@ use crate::i18n::tr;
 use crate::panel::{self, Buffer, Font, Palette, Text, TextOp, WHITE, paint, rgba};
 use crate::topbar::rounded_rect;
 
-const URL: &str = "https://github.com/claudsondouglas/ArcDockWin";
+const URL: &str = "https://github.com/HighzXs/Lumina";
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Área interna da janela e largura da barra lateral (px antes da escala).
 const WIDTH: f32 = 820.0;
@@ -714,9 +714,10 @@ fn blocks(page: usize) -> Vec<Block> {
             ]),
             Block::Label("Sobre"),
             Block::Card(vec![
-                Row::Info("ArcDockWin", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),
+                Row::Info("Lumina", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),
                 update_row(),
-                Row::Link("Repositório", "github.com/claudsondouglas/ArcDockWin"),
+                Row::Link("Repositório", "github.com/HighzXs/Lumina"),
+                Row::Info("Baseado no ArcDockWin", "claudsondouglas (MIT)".to_string()),
             ]),
         ],
     }
@@ -757,7 +758,7 @@ impl Win {
         };
         let mut texts: Vec<TextOp> = Vec::new();
         let mut text = |t: &str, font: Font, rect: [f32; 4], align: DWRITE_TEXT_ALIGNMENT, color: [f32; 4]| {
-            texts.push(TextOp { text: t.encode_utf16().collect(), font, rect, align, color, wrap: false, clip: None });
+            texts.push(TextOp { text: t.encode_utf16().collect(), font, rect, align, color, wrap: false, clip: None, trim: true });
         };
         let glyph = |g: u16| String::from_utf16_lossy(&[g]);
         let (lead, trail, center) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1401,7 +1402,7 @@ pub fn open() {
         }
         let Ok(module) = GetModuleHandleW(None) else { return };
         let hinst: HINSTANCE = module.into();
-        let class = w!("ArcDockWinSettings");
+        let class = w!("LuminaSettings");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
@@ -1429,7 +1430,7 @@ pub fn open() {
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
         let work = mi.rcWork;
         let (x, y) = ((work.left + work.right - ww) / 2, (work.top + work.bottom - wh) / 2);
-        let title = HSTRING::from(tr("Configurações do ArcDockWin"));
+        let title = HSTRING::from(tr("Configurações do Lumina"));
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), class, &title, style, x, y, ww, wh, None, None, Some(hinst), None)
         else {
             return;

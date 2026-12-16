@@ -1,5 +1,5 @@
 //! Configuração da animação de minimizar (tela de Configurações). Arquivo
-//! `%APPDATA%\ArcDockWin\animation.txt` com linhas `chave=valor`:
+//! `%APPDATA%\Lumina\animation.txt` com linhas `chave=valor`:
 //! `enabled=1|0` e `effect=block|genie|scale`. Padrão: ligada, Bloco.
 
 use std::sync::atomic::{AtomicU8, Ordering};

@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-const CLASS: windows::core::PCWSTR = w!("ArcDockWinPreview");
+const CLASS: windows::core::PCWSTR = w!("LuminaPreview");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER: usize = 1;
 const TICK_MS: u32 = 60;
@@ -180,7 +180,7 @@ fn ensure() {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             CLASS,
-            w!("ArcDockWin Preview"),
+            w!("Lumina Preview"),
             WS_POPUP,
             0,
             0,

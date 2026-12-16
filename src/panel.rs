@@ -160,7 +160,7 @@ pub enum Widget {
     /// Lista de `rows` linhas com imagem (ou glifo) à esquerda → [`Event::Click`] com o id da
     /// linha. `selected`: linha (posição em `items`) na cor de destaque. `scroll`: barra de
     /// rolagem `(início, tamanho)` em fração da lista toda. `big`: linhas mais altas.
-    List { items: Vec<Item>, rows: usize, selected: Option<usize>, scroll: Option<(f32, f32)>, big: bool },
+    List { items: Vec<Item>, rows: usize, selected: Option<usize>, scroll: Option<(f32, f32)>, big: bool, offset: f32 },
     /// Espaço vazio de `n` px (ex.: folga no pé de painel sem margem).
     Space(f32),
     /// Cartões da Central de Controle numa grade de 2 colunas, com margem própria (use em
@@ -428,8 +428,8 @@ pub enum Event<'a> {
     SubmitAsAdmin(u32),
     /// Seta para cima/baixo (a roda do mouse também chega assim): o código da tecla.
     Key(u16),
-    /// Roda do mouse em [`PanelContent::wheel_scrolls`]: linhas (+ desce, − sobe).
-    Scroll(i32),
+    /// Roda do mouse em [`PanelContent::wheel_scrolls`]: linhas, com fração (+ desce, − sobe).
+    Scroll(f32),
 }
 
 /// Conteúdo de um painel. Veja o exemplo no topo do módulo.
@@ -466,6 +466,12 @@ pub trait PanelContent {
     fn wheel_scrolls(&self) -> bool {
         false
     }
+    /// `true` enquanto houver animação própria: o painel chama [`PanelContent::step`] a cada quadro.
+    fn animating(&self) -> bool {
+        false
+    }
+    /// Avança a animação própria `dt` segundos; o painel reconstrói em seguida.
+    fn step(&mut self, _dt: f32) {}
     /// Controles atuais, de cima para baixo. Chamado ao abrir e a cada reconstrução.
     fn build(&mut self) -> Vec<Widget>;
     /// Ação num controle. `true` = reconstruir (chamar `build` de novo).
@@ -485,12 +491,14 @@ pub trait PanelContent {
     }
 }
 
-const CLASS: PCWSTR = w!("ArcDockWinPanel");
+const CLASS: PCWSTR = w!("LuminaPanel");
 /// Fecha o painel; postada para a própria janela. lParam 1 = devolver o foco.
 const WM_PANEL_CLOSE: u32 = WM_APP + 20;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Vigia de clique fora/Esc quando o painel não conseguiu a ativação.
 const TIMER_WATCH: usize = 2;
+/// Quadros da animação do conteúdo (rolagem suave).
+const TIMER_ANIM: usize = 3;
 const ANIM_MS: f32 = 120.0;
 /// Animação "Iniciar" ([`PanelContent::rise`]): duração ao abrir e ao fechar, e quanto sobe.
 const RISE_MS: f32 = 300.0;
@@ -649,6 +657,8 @@ pub(crate) struct TextOp {
     pub(crate) color: [f32; 4],
     pub(crate) wrap: bool,
     pub(crate) clip: Option<[f32; 4]>,
+    /// Corta o texto com "…" (falso nos campos, que rolam o texto inteiro).
+    pub(crate) trim: bool,
 }
 
 /// Cores do tema claro/escuro (também usadas pela janela de Configurações).
@@ -863,7 +873,7 @@ impl Text {
                 let _ = layout.SetTextAlignment(op.align);
                 if op.wrap {
                     let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                } else if op.clip.is_none() {
+                } else if op.trim {
                     let _ = layout.SetTrimming(&trim, sign.as_ref());
                 }
                 let [r, g, b, a] = op.color;
@@ -962,8 +972,8 @@ struct Panel {
     t: f32,
     /// Opacidade atual (0..1).
     fade: f32,
-    /// Roda do mouse acumulada (touchpads mandam passos pequenos).
-    wheel: i32,
+    /// Último quadro da animação do conteúdo (`None`: parada).
+    anim: Option<Instant>,
     /// Animação "Iniciar" e se está fechando (fantasma descendo, já fora de PANEL).
     rise: bool,
     closing: bool,
@@ -1007,8 +1017,8 @@ impl Panel {
             // Vidro (classe do dock): sem superfície GDI, o conteúdo vem da composição.
             let glass = CreateWindowExW(
                 ex | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-                w!("ArcDockWinGlass"),
-                w!("ArcDockWinPanelGlass"),
+                w!("LuminaGlass"),
+                w!("LuminaPanelGlass"),
                 WS_POPUP,
                 anchor.x,
                 anchor.y,
@@ -1075,7 +1085,7 @@ impl Panel {
                 start: Instant::now(),
                 t: 0.0,
                 fade: 0.0,
-                wheel: 0,
+                anim: None,
                 rise,
                 closing: false,
                 block: false,
@@ -1302,6 +1312,7 @@ impl Panel {
                 color,
                 wrap: false,
                 clip: None,
+                trim: true,
             }
         };
         let glyph = |g: u16| String::from_utf16_lossy(&[g]);
@@ -1342,6 +1353,7 @@ impl Panel {
                         color: pal.dim,
                         wrap: true,
                         clip: None,
+                        trim: false,
                     });
                 }
                 Widget::Row { id: rid, glyph: g, text: t, sub, selected }
@@ -1401,12 +1413,23 @@ impl Panel {
                 Widget::Label(t) => {
                     texts.push(mk(t, Font::Small, [left + inset, y + 6.0 * s, right - left - 2.0 * inset, wh - 6.0 * s], DWRITE_TEXT_ALIGNMENT_LEADING, pal.dim));
                 }
-                Widget::List { items, selected, scroll, big, .. } => {
+                Widget::List { items, selected, scroll, big, offset, .. } => {
+                    // Lista deslizando: desenha com uma linha a mais e devolve o que havia acima
+                    // e abaixo, para as linhas entrarem e saírem por baixo das bordas.
+                    let (vt, vb) = (y, y + wh);
+                    let sliding = scroll.is_some();
+                    let line = bw as usize * 4;
+                    let row_px = |v: f32| ((v + mt).round().max(0.0) as usize).min(bh as usize) * line;
+                    let rows_h = if *big { LIST_ROW_BIG } else { LIST_ROW } * s;
+                    let above = row_px(vt - rows_h)..row_px(vt);
+                    let below = row_px(vb)..row_px(vb + rows_h);
+                    let saved = sliding.then(|| (pm.data_mut()[above.clone()].to_vec(), pm.data_mut()[below.clone()].to_vec()));
+                    let (first_text, first_zone) = (texts.len(), zones.len());
                     let rh = if *big { LIST_ROW_BIG } else { LIST_ROW } * s;
                     let bar = if scroll.is_some() { 10.0 * s } else { 0.0 };
                     let (font, gap) = if *big { (Font::Large, 52.0 * s) } else { (Font::Body, 40.0 * s) };
                     for (k, it) in items.iter().enumerate() {
-                        let ry = y + k as f32 * rh;
+                        let ry = y + (k as f32 - offset) * rh;
                         let (zy, zh) = (ry + 2.0 * s, rh - 4.0 * s);
                         let sel = *selected == Some(k);
                         let ink = if sel { WHITE } else { pal.ink };
@@ -1463,6 +1486,17 @@ impl Panel {
                         let name_r = button.map_or(content_r - hint_w, |(bx, ..)| (content_r - hint_w).min(bx - 8.0 * s));
                         let name_w = name_r - tx - gap;
                         texts.push(mk(&it.text, font, [tx + gap, ry, name_w, rh], DWRITE_TEXT_ALIGNMENT_LEADING, ink));
+                    }
+                    if let Some((top_px, bottom_px)) = saved {
+                        pm.data_mut()[above].copy_from_slice(&top_px);
+                        pm.data_mut()[below].copy_from_slice(&bottom_px);
+                        for t in &mut texts[first_text..] {
+                            t.clip = Some([left + m, vt + mt, right + m, vb + mt]);
+                        }
+                        for z in &mut zones[first_zone..] {
+                            let (a, b) = (z.y.max(vt), (z.y + z.h).min(vb));
+                            (z.y, z.h) = (a, (b - a).max(0.0));
+                        }
                     }
                     if let Some((start, size)) = scroll {
                         let (bw, bx) = (3.0 * s, right - 3.0 * s);
@@ -1840,6 +1874,7 @@ impl Panel {
                                 color: pal.dim,
                                 wrap: false,
                                 clip: Some([ix + m, fy + mt, ix + iw + m, fy + fh + mt]),
+                                trim: false,
                             });
                         }
                         field_ops.push(TextOp {
@@ -1850,6 +1885,7 @@ impl Panel {
                             color: pal.ink,
                             wrap: false,
                             clip: Some([ix + m, fy + mt, ix + iw + m, fy + fh + mt]),
+                            trim: false,
                         });
                     }
                     if focused {
@@ -2064,6 +2100,26 @@ impl Panel {
             self.rebuild();
         } else {
             self.redraw();
+        }
+        if self.anim.is_none() && self.content.animating() {
+            self.anim = Some(Instant::now());
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ANIM, 10, None);
+            }
+        }
+    }
+
+    fn anim_content(&mut self) {
+        let Some(last) = self.anim else { return };
+        let now = Instant::now();
+        self.content.step((now - last).as_secs_f32().min(0.05));
+        self.anim = Some(now);
+        self.rebuild();
+        if !self.content.animating() {
+            self.anim = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
         }
     }
 
@@ -2410,7 +2466,7 @@ fn reveal(raw: isize) {
 fn sync_lift() {
     let on = OPEN_ITEM.with(|o| o.get()).is_some_and(|(k, _)| k == "launcher");
     unsafe {
-        if let Ok(dock) = FindWindowW(w!("ArcDockWin"), None) {
+        if let Ok(dock) = FindWindowW(w!("Lumina"), None) {
             let _ = PostMessageW(Some(dock), crate::WM_DOCK_LIFT, WPARAM(on as usize), LPARAM(0));
         }
     }
@@ -2624,12 +2680,8 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 with_panel(|p| {
                     if p.content.wheel_scrolls() {
                         // 40 unidades = 1 linha (3 linhas por "clique" da roda, como o Windows).
-                        p.wheel += delta;
-                        let lines = p.wheel / 40;
-                        if lines != 0 {
-                            p.wheel -= lines * 40;
-                            p.emit(Event::Scroll(-lines));
-                        }
+                        // Em fração, para o touchpad deslizar junto com o dedo.
+                        p.emit(Event::Scroll(-delta as f32 / 40.0));
                     } else {
                         p.emit(Event::Key(if delta > 0 { VK_UP.0 } else { VK_DOWN.0 }));
                     }
@@ -2653,6 +2705,10 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_PANEL_CLOSE => {
                 close_now(lp.0 != 0);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_ANIM => {
+                with_panel(|p| p.anim_content());
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_WATCH => {

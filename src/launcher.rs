@@ -5,7 +5,7 @@
 //!
 //! Apps vêm da pasta Aplicativos do Windows (`shell:AppsFolder`, com os apps da Store e os
 //! atalhos do menu Iniciar); documentos, da pasta de itens recentes. O que é mais aberto sobe
-//! na lista (contagem em `%APPDATA%\ArcDockWin\launches.txt`).
+//! na lista (contagem em `%APPDATA%\Lumina\launches.txt`).
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
     SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetCursorPos, PostMessageW, SW_SHOWNORMAL, WM_APP};
 use windows::core::{HSTRING, w};
 
 use crate::apps::{APPS_FOLDER, load_icon};
@@ -49,8 +49,6 @@ const LABEL_H: f32 = 32.0;
 const ROW_H: f32 = 44.0;
 const ROW_BIG_H: f32 = 56.0;
 const TAIL_H: f32 = 10.0;
-/// Apps com ícone já carregado na pré-carga (a primeira tela).
-const FIRST_ICONS: usize = VISIBLE;
 /// Máximo de linhas por grupo.
 const MAX_APPS: usize = 5;
 const MAX_SETTINGS: usize = 3;
@@ -130,8 +128,9 @@ static WANTED: LazyLock<Mutex<(Vec<(String, i32)>, std::collections::HashSet<Str
     LazyLock::new(Default::default);
 /// Já há um [`WM_ICONS`] a caminho (vários ícones prontos viram um redesenho só).
 static ICONS_POSTED: AtomicBool = AtomicBool::new(false);
-/// Postada à topbar quando ícones novos ficaram prontos; ela repassa ao painel.
-pub const WM_ICONS: u32 = WM_APP + 52;
+/// Postada ao dock (a janela que sempre existe; a barra do topo pode estar desligada) quando
+/// ícones novos ficaram prontos; ele repassa ao painel. Não repetir [`crate::update::WM_UPDATE`].
+pub const WM_ICONS: u32 = WM_APP + 58;
 /// Quantas vezes cada coisa foi aberta pelo lançador.
 static LAUNCHES: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(|| Mutex::new(load_launches()));
 
@@ -179,18 +178,20 @@ pub fn preload() {
         }
         let all = installed();
         let docs = recent_docs();
-        // Os mais abertos primeiro: são os que aparecem como melhor resultado.
-        let mut first: Vec<&Entry> = all.iter().filter(|e| e.useful).collect();
-        first.sort_by_key(|e| Reverse(launches(&app_key(e))));
-        for e in first.into_iter().take(FIRST_ICONS) {
-            cached_icon(&app_source(e), icon_px(false));
-            cached_icon(&app_source(e), icon_px(true));
-        }
+        let all = Arc::new(all);
         if let Ok(mut apps) = APPS.lock() {
-            *apps = Some(Arc::new(all));
+            *apps = Some(all.clone());
         }
         if let Ok(mut d) = DOCS.lock() {
             *d = Some(Arc::new(docs));
+        }
+        // Os ícones de todos os apps do dia a dia, os mais abertos primeiro: digitando, o
+        // resultado já aparece com ícone.
+        let mut first: Vec<&Entry> = all.iter().filter(|e| e.useful).collect();
+        first.sort_by_key(|e| Reverse(launches(&app_key(e))));
+        for e in first {
+            cached_icon(&app_source(e), icon_px(false));
+            cached_icon(&app_source(e), icon_px(true));
         }
         LOADING.store(false, Ordering::Release);
     });
@@ -239,12 +240,12 @@ fn icon_or_request(source: &str, px: i32) -> Option<Pixmap> {
     None
 }
 
-/// A topbar recebeu [`WM_ICONS`]: os próximos ícones prontos podem postar de novo.
+/// O dock recebeu [`WM_ICONS`]: os próximos ícones prontos podem postar de novo.
 pub fn icons_arrived() {
     ICONS_POSTED.store(false, Ordering::Release);
 }
 
-/// Carrega os ícones pedidos em [`icon_or_request`], avisando a topbar a cada um.
+/// Carrega os ícones pedidos em [`icon_or_request`], avisando o dock a cada um.
 fn load_wanted() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -265,8 +266,12 @@ fn load_wanted() {
             w.1.remove(&format!("{px}|{source}"));
         }
         if !ICONS_POSTED.swap(true, Ordering::AcqRel) {
-            unsafe {
-                let _ = PostMessageW(Some(crate::topbar::hwnd()), WM_ICONS, WPARAM(0), LPARAM(0));
+            let sent = unsafe {
+                FindWindowW(w!("Lumina"), None).and_then(|dock| PostMessageW(Some(dock), WM_ICONS, WPARAM(0), LPARAM(0)))
+            };
+            // Aviso perdido: o próximo ícone tenta de novo.
+            if sent.is_err() {
+                ICONS_POSTED.store(false, Ordering::Release);
             }
         }
     }
@@ -337,8 +342,10 @@ struct Launcher {
     groups: Vec<(&'static str, Vec<Hit>)>,
     /// Linha selecionada entre todas (o melhor resultado é a 0).
     sel: usize,
-    /// Sem busca: primeira linha visível da lista de apps.
-    top: usize,
+    /// Sem busca: primeira linha visível da lista de apps (o destino da rolagem, em linhas).
+    top: f32,
+    /// Onde a rolagem está agora; persegue `top`.
+    shown: f32,
     /// Efeito Bloco: sai do topo do dock (um ícone no meio dele) e volta para lá.
     origin: RECT,
 }
@@ -369,7 +376,7 @@ pub fn toggle() {
         let docs = DOCS.lock().ok().and_then(|d| d.clone()).unwrap_or_default();
         // Atualiza em segundo plano para a próxima vez (app instalado, documento novo).
         preload();
-        let mut l = Launcher { all, docs, query: String::new(), best: None, best_label: "", groups: Vec::new(), sel: 0, top: 0, origin };
+        let mut l = Launcher { all, docs, query: String::new(), best: None, best_label: "", groups: Vec::new(), sel: 0, top: 0.0, shown: 0.0, origin };
         l.filter("");
         Box::new(l)
     });
@@ -533,7 +540,8 @@ impl Launcher {
         self.query = query.to_string();
         self.sel = 0;
         self.best = None;
-        self.top = 0;
+        self.top = 0.0;
+        self.shown = 0.0;
         self.groups.clear();
         let q = fold(query.trim());
         if q.is_empty() {
@@ -804,6 +812,16 @@ impl PanelContent for Launcher {
     fn notify(&mut self, msg: u32, _wparam: usize) -> bool {
         msg == WM_ICONS
     }
+    fn animating(&self) -> bool {
+        self.shown != self.top
+    }
+    fn step(&mut self, dt: f32) {
+        // Aproxima rápido e freia no fim; o mesmo ritmo em qualquer taxa de quadros.
+        self.shown += (self.top - self.shown) * (1.0 - (-dt * 16.0).exp());
+        if (self.top - self.shown).abs() < 0.02 {
+            self.shown = self.top;
+        }
+    }
     fn build(&mut self) -> Vec<Widget> {
         let mut out = vec![Widget::Search {
             id: FIELD,
@@ -814,17 +832,21 @@ impl PanelContent for Launcher {
         if self.query.trim().is_empty() {
             let Some((label, apps)) = self.groups.first() else { return out };
             let n = apps.len();
-            let end = (self.top + VISIBLE).min(n);
-            let items = (self.top..end).map(|pos| self.item(&apps[pos], pos, false)).collect();
-            let scroll = (n > VISIBLE).then(|| (self.top as f32 / n as f32, VISIBLE as f32 / n as f32));
+            let first = (self.shown as usize).min(n.saturating_sub(1));
+            let offset = self.shown - first as f32;
+            // No meio do caminho aparece um pedaço de linha em cima e outro embaixo.
+            let end = (first + VISIBLE + usize::from(offset > 0.0)).min(n);
+            let items = (first..end).map(|pos| self.item(&apps[pos], pos, false)).collect();
+            let scroll = (n > VISIBLE).then(|| (self.shown / n as f32, VISIBLE as f32 / n as f32));
             out.push(Widget::Label((*label).into()));
             out.push(Widget::List {
                 items,
                 rows: VISIBLE.min(n),
                 // A roda pode deixar a seleção fora da parte visível: aí nada fica marcado.
-                selected: (self.sel >= self.top && self.sel < end).then(|| self.sel - self.top),
+                selected: (self.sel >= first && self.sel < end).then(|| self.sel - first),
                 scroll,
                 big: false,
+                offset,
             });
             out.push(Widget::Space(10.0));
             return out;
@@ -834,13 +856,13 @@ impl PanelContent for Launcher {
         if let Some(best) = &self.best {
             out.push(Widget::Label(self.best_label.into()));
             let items = vec![self.item(best, 0, true)];
-            out.push(Widget::List { items, rows: 1, selected: sel_in(0, 1), scroll: None, big: true });
+            out.push(Widget::List { items, rows: 1, selected: sel_in(0, 1), scroll: None, big: true, offset: 0.0 });
             pos = 1;
         }
         for (label, list) in &self.groups {
             out.push(Widget::Label((*label).into()));
             let items = list.iter().enumerate().map(|(k, h)| self.item(h, pos + k, false)).collect();
-            out.push(Widget::List { items, rows: list.len(), selected: sel_in(pos, list.len()), scroll: None, big: false });
+            out.push(Widget::List { items, rows: list.len(), selected: sel_in(pos, list.len()), scroll: None, big: false, offset: 0.0 });
             pos += list.len();
         }
         // Folga para a última linha não encostar no canto arredondado.
@@ -876,10 +898,9 @@ impl PanelContent for Launcher {
                     self.sel = (self.sel + 1).min(n - 1);
                 }
                 // Lista de apps sem busca: rola para a seleção ficar à vista.
-                if self.sel < self.top {
-                    self.top = self.sel;
-                } else if self.sel >= self.top + VISIBLE {
-                    self.top = self.sel + 1 - VISIBLE;
+                if self.query.trim().is_empty() {
+                    let sel = self.sel as f32;
+                    self.top = self.top.clamp((sel + 1.0 - VISIBLE as f32).max(0.0), sel);
                 }
                 true
             }
@@ -888,14 +909,9 @@ impl PanelContent for Launcher {
                 if !self.query.trim().is_empty() {
                     return false;
                 }
-                let n = self.rows().count();
-                let max_top = n.saturating_sub(VISIBLE);
-                let top = (self.top as i64 + lines as i64).clamp(0, max_top as i64) as usize;
-                if top == self.top {
-                    return false;
-                }
-                self.top = top;
-                true
+                let max_top = self.rows().count().saturating_sub(VISIBLE) as f32;
+                self.top = (self.top + lines).clamp(0.0, max_top);
+                false
             }
             _ => false,
         }

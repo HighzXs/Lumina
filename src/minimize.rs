@@ -155,7 +155,7 @@ pub fn init() {
     restore_native();
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return };
-        let class = w!("ArcDockWinMinimize");
+        let class = w!("LuminaMinimize");
         let wc = WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: module.into(), lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
         let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
@@ -275,7 +275,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Onde foi o clique: a janela que abrir logo depois nasce dali.
             let mut class = [0u16; 16];
             let n = GetClassNameW(root, &mut class) as usize;
-            CLICK_DOCK.store(String::from_utf16_lossy(&class[..n]) == "ArcDockWin", Ordering::Relaxed);
+            CLICK_DOCK.store(String::from_utf16_lossy(&class[..n]) == "Lumina", Ordering::Relaxed);
             CLICK_X.store(pt.x, Ordering::Relaxed);
             CLICK_Y.store(pt.y, Ordering::Relaxed);
             CLICK_AT.store(windows::Win32::System::SystemInformation::GetTickCount64(), Ordering::Relaxed);
@@ -758,7 +758,7 @@ fn anim_thread(ready: std::sync::mpsc::Sender<()>) {
             let _ = ready.send(());
             return;
         };
-        let class = w!("ArcDockWinAnim");
+        let class = w!("LuminaAnim");
         let wc = WNDCLASSW { lpfnWndProc: Some(anim_proc), hInstance: module.into(), lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
         let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
@@ -1101,7 +1101,7 @@ struct Morph {
     light: bool,
     /// Modo leve: o próximo quadro é pulado.
     skip: bool,
-    /// Medição (vai para o arcdockwin.log no fim): quadros desenhados, tempo de desenho somado
+    /// Medição (vai para o lumina.log no fim): quadros desenhados, tempo de desenho somado
     /// e o pior, e quando o primeiro quadro saiu.
     frames: u32,
     draw_ms: f32,

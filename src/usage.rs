@@ -452,7 +452,7 @@ pub(crate) fn http_get(host: PCWSTR, path: PCWSTR, headers: &str) -> Option<(u32
     }
     let ok = |h: *mut core::ffi::c_void| (!h.is_null()).then_some(Handle(h));
     unsafe {
-        let session = ok(WinHttpOpen(w!("ArcDockWin"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        let session = ok(WinHttpOpen(w!("Lumina"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         let _ = WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000);
         let conn = ok(WinHttpConnect(session.0, host, INTERNET_DEFAULT_HTTPS_PORT, 0))?;
         let req = ok(WinHttpOpenRequest(conn.0, w!("GET"), path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;

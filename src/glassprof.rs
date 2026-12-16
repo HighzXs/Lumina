@@ -1,5 +1,5 @@
 //! Ajustes do vidro (desfoque, saturação, brilho e cor da tinta) e predefinições com nome em
-//! `%APPDATA%\ArcDockWin\glass_presets.txt`: cada uma começa com `[nome]` e segue com `chave=valor`.
+//! `%APPDATA%\Lumina\glass_presets.txt`: cada uma começa com `[nome]` e segue com `chave=valor`.
 
 use crate::config;
 

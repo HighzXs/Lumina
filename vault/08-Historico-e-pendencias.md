@@ -18,3 +18,10 @@
 
 ## Historico detalhado
 Veja `../PROXIMOS.md` (anotacoes datadas do dono/Claude) e os `//!` no topo de cada arquivo de `src/`.
+
+## 0.6.0: virou Lumina (fork do ArcDockWin, repo HighzXs/Lumina)
+
+- Nome novo em exe, classes de janela, `%APPDATA%\Lumina` e chave Run. Quem tinha o ArcDockWin é migrado pelo WebDark (`dock.py`).
+- Ícones do lançador: `WM_ICONS` (WM_APP+58) vai para a janela do dock, não para a barra do topo (que pode estar desligada). A pré-carga carrega o ícone de todos os apps do dia a dia.
+- Rolagem do lançador desliza: `Widget::List.offset`, `PanelContent::animating/step`, `TIMER_ANIM` em `panel.rs`.
+- A atualização é feita pelo WebDark (release `vX.Y.Z` com `lumina.exe`); `auto_update=0`.

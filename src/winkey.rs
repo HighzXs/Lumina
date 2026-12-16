@@ -106,7 +106,7 @@ fn release_masked(win: VIRTUAL_KEY) {
 fn open_launcher() {
     unsafe {
         // Os docks são recriados (monitores, configurações): procura a janela na hora.
-        if let Ok(dock) = FindWindowW(w!("ArcDockWin"), None) {
+        if let Ok(dock) = FindWindowW(w!("Lumina"), None) {
             let _ = PostMessageW(Some(dock), crate::WM_LAUNCHER, WPARAM(0), LPARAM(0));
         }
     }

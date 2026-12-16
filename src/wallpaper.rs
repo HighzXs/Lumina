@@ -214,7 +214,7 @@ fn compile(entry: PCSTR, target: PCSTR) -> Option<Vec<u8>> {
     if ok.is_err() {
         if let Some(e) = errors {
             let msg = unsafe { std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize()) };
-            let _ = std::fs::write(std::env::temp_dir().join("arcdockwin-wallpaper.log"), msg);
+            let _ = std::fs::write(std::env::temp_dir().join("lumina-wallpaper.log"), msg);
         }
         return None;
     }
@@ -372,7 +372,7 @@ fn surfaces(gpu: &Gpu, host: HWND) -> Vec<Surface> {
             // Solta primeiro e filha depois: criar já filha de outro processo falha.
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("ArcDockWinWallpaper"),
+                w!("LuminaWallpaper"),
                 w!(""),
                 WS_POPUP,
                 0,
@@ -482,7 +482,7 @@ fn run() {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
-            lpszClassName: w!("ArcDockWinWallpaper"),
+            lpszClassName: w!("LuminaWallpaper"),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -562,7 +562,7 @@ fn run() {
     }
 }
 
-/// `arcdockwin.exe --wallpaper-preview <pasta> <segundos> <hora> <desenho>`: grava em BMP cada
+/// `lumina.exe --wallpaper-preview <pasta> <segundos> <hora> <desenho>`: grava em BMP cada
 /// estilo no instante, hora do dia e desenho pedidos (para conferir sem mexer na área de trabalho).
 pub fn preview_if_requested() -> bool {
     let mut args = std::env::args().skip(1);

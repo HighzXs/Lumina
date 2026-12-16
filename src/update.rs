@@ -21,7 +21,7 @@ use crate::config;
 
 /// Estado mudou (postada para o dock principal); wParam = 1: exe novo no lugar, reabrir.
 pub const WM_UPDATE: u32 = WM_APP + 52;
-const REPO: &str = "claudsondouglas/ArcDockWin";
+const REPO: &str = "HighzXs/Lumina";
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
@@ -152,7 +152,7 @@ fn latest() -> Option<Option<(String, Asset)>> {
     let asset = v["assets"]
         .as_array()?
         .iter()
-        .find(|a| a["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("arcdockwin.exe")))?;
+        .find(|a| a["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("lumina.exe")))?;
     let asset = Asset {
         url: asset["browser_download_url"].as_str()?.to_string(),
         size: asset["size"].as_u64()?,
