@@ -253,7 +253,7 @@ pub fn menu(owner: HWND, anchor: POINT) {
         }
         let _ = SetForegroundWindow(owner);
         let flags = TPM_RETURNCMD | TPM_TOPALIGN | TPM_CENTERALIGN;
-        let cmd = TrackPopupMenu(menu, flags, anchor.x, anchor.y, None, owner, None).0 as usize;
+        let cmd = TrackPopupMenu(menu, flags | crate::minimize::menu_flags(), anchor.x, anchor.y, None, owner, None).0 as usize;
         let _ = DestroyMenu(menu);
         if let Some(&h) = cmd.checked_sub(1).and_then(|i| list.get(i)) {
             activate(target, h);

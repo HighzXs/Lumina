@@ -1,6 +1,6 @@
 //! Diário curto de início e saída do dock em `%APPDATA%\ArcDockWin\arcdockwin.log`: quando o
 //! dock some sozinho, diz quem pediu a saída (menu, WM_CLOSE de fora, fim de sessão...) ou se
-//! ele travou. Passando de 64 KB, o arquivo recomeça.
+//! ele travou. Passando de 64 KB, o arquivo vira `arcdockwin.old.log` e recomeça.
 
 use std::io::Write;
 
@@ -22,8 +22,11 @@ pub fn line(text: &str) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let fresh = std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES);
-    let file = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&p);
+    // Passou do limite: o atual vira `arcdockwin.old.log` (o anterior a ele sai) e recomeça.
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) {
+        let _ = std::fs::rename(&p, p.with_file_name("arcdockwin.old.log"));
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&p);
     if let Ok(mut f) = file {
         let _ = f.write_all(entry.as_bytes());
     }

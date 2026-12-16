@@ -179,6 +179,22 @@ pub enum Widget {
     Bar { label: String, value: String, frac: f32, strong: bool },
     /// Galeria de miniaturas 16:9, duas por fileira, com o nome embaixo → [`Event::Click`].
     Gallery(Vec<Shot>),
+    /// Mini player: cartão com o degradê das cores da capa (`colors`, RGB), capa grande (BGRA
+    /// pré-multiplicado), título, artista e álbum, barra de progresso (`progress` 0..1;
+    /// `times` = decorrido e total) → [`Event::Slide`] com `seek`, e anterior/tocar/próxima
+    /// (`buttons`) → [`Event::Click`].
+    Player {
+        cover: Option<Pixmap>,
+        title: String,
+        artist: String,
+        album: String,
+        colors: [[u8; 3]; 2],
+        progress: Option<f32>,
+        times: (String, String),
+        playing: bool,
+        seek: u32,
+        buttons: [u32; 3],
+    },
 }
 
 /// Miniatura de [`Widget::Gallery`]: imagem BGRA (sem ela, um quadro vazio com ⊘), nome e
@@ -389,7 +405,8 @@ fn localize_widgets(widgets: &mut [Widget]) {
             }
             // App names, Wi-Fi SSIDs, and filenames are user/system content, not UI labels.
             Widget::Gallery(shots) => shots.iter_mut().for_each(|shot| translate(&mut shot.label)),
-            Widget::Icons { .. } | Widget::List { .. } | Widget::Slider { .. } | Widget::Separator | Widget::Space(_) => {}
+            // Música: nomes vêm do app que está tocando.
+            Widget::Icons { .. } | Widget::List { .. } | Widget::Slider { .. } | Widget::Separator | Widget::Space(_) | Widget::Player { .. } => {}
         }
     }
 }
@@ -411,6 +428,8 @@ pub enum Event<'a> {
     SubmitAsAdmin(u32),
     /// Seta para cima/baixo (a roda do mouse também chega assim): o código da tecla.
     Key(u16),
+    /// Roda do mouse em [`PanelContent::wheel_scrolls`]: linhas (+ desce, − sobe).
+    Scroll(i32),
 }
 
 /// Conteúdo de um painel. Veja o exemplo no topo do módulo.
@@ -435,10 +454,31 @@ pub trait PanelContent {
     fn liquid(&self) -> bool {
         false
     }
+    /// `true`: abre subindo de baixo e fecha descendo, como o Iniciar do Windows (lançador).
+    fn rise(&self) -> bool {
+        false
+    }
+    /// Altura fixa em px (antes da escala); `None` = a altura do conteúdo.
+    fn fixed_height(&self) -> Option<f32> {
+        None
+    }
+    /// `true`: a roda do mouse rola ([`Event::Scroll`]) em vez de mover a seleção.
+    fn wheel_scrolls(&self) -> bool {
+        false
+    }
     /// Controles atuais, de cima para baixo. Chamado ao abrir e a cada reconstrução.
     fn build(&mut self) -> Vec<Widget>;
     /// Ação num controle. `true` = reconstruir (chamar `build` de novo).
     fn event(&mut self, ev: Event) -> bool;
+    /// De onde o painel sai como bloco (e para onde volta), na tela; `None` = o item.
+    fn origin(&self) -> Option<RECT> {
+        None
+    }
+    /// `false`: abre sem tomar o foco do app da frente (ex.: mini player aberto pelo hover);
+    /// fecha com Esc, clique fora ou quando quem abriu manda ([`close`]).
+    fn activate(&self) -> bool {
+        true
+    }
     /// Mensagem repassada por [`notify`]. `true` = reconstruir.
     fn notify(&mut self, _msg: u32, _wparam: usize) -> bool {
         false
@@ -449,10 +489,15 @@ const CLASS: PCWSTR = w!("ArcDockWinPanel");
 /// Fecha o painel; postada para a própria janela. lParam 1 = devolver o foco.
 const WM_PANEL_CLOSE: u32 = WM_APP + 20;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const TIMER_ANIM: usize = 1;
 /// Vigia de clique fora/Esc quando o painel não conseguiu a ativação.
 const TIMER_WATCH: usize = 2;
 const ANIM_MS: f32 = 120.0;
+/// Animação "Iniciar" ([`PanelContent::rise`]): duração ao abrir e ao fechar, e quanto sobe.
+const RISE_MS: f32 = 300.0;
+const RISE_OUT_MS: f32 = 160.0;
+const RISE_SLIDE: f32 = 56.0;
+/// Quadro da animação, postado no ritmo do monitor (DwmFlush) por uma thread.
+const WM_ANIM_TICK: u32 = WM_APP + 21;
 /// Deslize da animação de abrir (px antes da escala).
 const SLIDE: f32 = 6.0;
 /// Margens da janela para a sombra (lados e baixo; em cima é só o espaço até a barra).
@@ -478,6 +523,9 @@ const CARD_GAP: f32 = 12.0;
 const CARD_PAD: f32 = 14.0;
 /// Canto dos cartões de [`Widget::Cards`].
 const CARD_RADIUS: f32 = 18.0;
+/// Altura de [`Widget::Player`] e lado da capa dele.
+const PLAYER_H: f32 = 222.0;
+const PLAYER_COVER: f32 = 96.0;
 
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
@@ -494,6 +542,10 @@ thread_local! {
     /// Fechar pedido com o painel emprestado (ex.: ShellExecute de dentro de um evento roda um
     /// laço de mensagens e o WM_PANEL_CLOSE chega antes de o evento acabar): o `restore` dele.
     static CLOSE_PENDING: cell::Cell<Option<bool>> = const { cell::Cell::new(None) };
+    /// Painel aberto sem ativação ([`PanelContent::activate`] = `false`).
+    static PASSIVE: cell::Cell<bool> = const { cell::Cell::new(false) };
+    /// Painel fechando com animação ([`fade_out`]).
+    static CLOSING: RefCell<Option<Panel>> = const { RefCell::new(None) };
 }
 
 /// O painel aberto não fecha quando o processo `pid` toma o primeiro plano ou recebe cliques
@@ -623,6 +675,16 @@ pub(crate) struct Palette {
 
 impl Palette {
     pub(crate) fn new() -> Self {
+        let mut p = Self::base();
+        // Cor da tinta escolhida nas Configurações (a opacidade de cada camada continua).
+        if let Some([r, g, b]) = crate::config::glass_tint() {
+            p.tint = [r, g, b, p.tint[3]];
+            p.glass = [r, g, b, p.glass[3]];
+        }
+        p
+    }
+
+    fn base() -> Self {
         let accent = crate::accent_color().unwrap_or([0, 120, 212, 255]);
         if crate::light_theme() {
             Self {
@@ -636,7 +698,7 @@ impl Palette {
                 accent,
                 ink: [0.0, 0.0, 0.0, 0.9],
                 dim: [0.0, 0.0, 0.0, 0.55],
-                glass: [246, 246, 248, 150],
+                glass: [246, 246, 248, 120],
                 card: [255, 255, 255, 115],
                 card_line: [255, 255, 255, 190],
                 circle: [0, 0, 0, 24],
@@ -655,7 +717,7 @@ impl Palette {
                 accent,
                 ink: [1.0, 1.0, 1.0, 0.95],
                 dim: [1.0, 1.0, 1.0, 0.6],
-                glass: [28, 28, 32, 150],
+                glass: [28, 28, 32, 105],
                 card: [255, 255, 255, 30],
                 card_line: [255, 255, 255, 45],
                 circle: [255, 255, 255, 48],
@@ -898,6 +960,16 @@ struct Panel {
     start: Instant,
     /// Progresso da animação de abrir (0..1, já suavizado).
     t: f32,
+    /// Opacidade atual (0..1).
+    fade: f32,
+    /// Roda do mouse acumulada (touchpads mandam passos pequenos).
+    wheel: i32,
+    /// Animação "Iniciar" e se está fechando (fantasma descendo, já fora de PANEL).
+    rise: bool,
+    closing: bool,
+    /// Efeito Bloco: o painel sai do item como bloco (escondido até o bloco chegar) e volta
+    /// para ele ao fechar.
+    block: bool,
 }
 
 impl Panel {
@@ -969,6 +1041,7 @@ impl Panel {
                 }
             };
             let radius = if content.liquid() { LIQUID_RADIUS } else { RADIUS };
+            let rise = content.rise();
             let glass_fx = glass::Glass::new(glass, radius * scale).ok();
 
             let text = Text::new(scale)?;
@@ -1001,6 +1074,11 @@ impl Panel {
                 tracking: false,
                 start: Instant::now(),
                 t: 0.0,
+                fade: 0.0,
+                wheel: 0,
+                rise,
+                closing: false,
+                block: false,
             })
         }
     }
@@ -1049,6 +1127,7 @@ impl Panel {
             Widget::Button { .. } => 40.0,
             Widget::Separator => 9.0,
             Widget::Banner { .. } => 52.0,
+            Widget::Player { .. } => PLAYER_H,
             Widget::Meter { .. } => 56.0,
             Widget::Bar { .. } => 26.0,
             Widget::Field { .. } => 40.0,
@@ -1106,7 +1185,8 @@ impl Panel {
         let above = self.content.above();
         let room = if above { self.item.top - self.work.top } else { self.work.bottom - self.item.bottom };
         let max_h = room as f32 - (GAP + SHADOW) * s;
-        self.h = (y + pad).min(max_h).ceil() as i32;
+        let content_h = self.content.fixed_height().map_or(y + pad, |h| h * s);
+        self.h = content_h.min(max_h).ceil() as i32;
         self.widgets = placed;
 
         // Posição: borda direita na do item (ou centro no centro), sem sair da área de trabalho.
@@ -1478,7 +1558,7 @@ impl Panel {
                                         let ts = Transform::from_scale(k, k).post_translate(ix, ay);
                                         let mut pt = Paint::default();
                                         pt.anti_alias = true;
-                                        pt.shader = Pattern::new(img.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, ts);
+                                        pt.shader = Pattern::new(img.as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, 1.0, ts);
                                         pm.fill_path(&p, &pt, FillRule::Winding, tf, None);
                                     }
                                     _ => {
@@ -1557,6 +1637,82 @@ impl Panel {
                         kind: ZoneKind::Slider(*sid, tl, tr),
                     });
                     texts.push(mk(label, Font::Body, [right - inset - label_w, y, label_w, wh], DWRITE_TEXT_ALIGNMENT_TRAILING, pal.ink));
+                }
+                Widget::Player { cover, title, artist, album, colors, progress, times, playing, seek, buttons } => {
+                    let (cx, cy, cw, ch) = (left, y + 2.0 * s, right - left, wh - 4.0 * s);
+                    // Degradê: a cor forte da capa em cima à esquerda, a outra embaixo à direita
+                    // (a DIB é BGRA: troca vermelho e azul).
+                    let col = |c: [u8; 3]| tiny_skia::Color::from_rgba8(c[2], c[1], c[0], 255);
+                    let grad = tiny_skia::LinearGradient::new(
+                        tiny_skia::Point::from_xy(cx, cy),
+                        tiny_skia::Point::from_xy(cx + cw, cy + ch),
+                        vec![tiny_skia::GradientStop::new(0.0, col(colors[0])), tiny_skia::GradientStop::new(1.0, col(colors[1]))],
+                        SpreadMode::Pad,
+                        Transform::identity(),
+                    );
+                    if let (Some(shader), Some(p)) = (grad, rounded_rect(cx, cy, cw, ch, 14.0 * s)) {
+                        let pt = Paint { shader, anti_alias: true, ..Default::default() };
+                        pm.fill_path(&p, &pt, FillRule::Winding, tf, None);
+                    }
+                    let white = [1.0, 1.0, 1.0, 1.0];
+                    let soft = [1.0, 1.0, 1.0, 0.74];
+                    let a = PLAYER_COVER * s;
+                    let (ix, iy) = (cx + 14.0 * s, cy + 14.0 * s);
+                    match (cover, rounded_rect(ix, iy, a, a, 10.0 * s)) {
+                        (Some(img), Some(p)) => {
+                            let k = a / img.width().max(1) as f32;
+                            let ts = Transform::from_scale(k, k).post_translate(ix, iy);
+                            let mut pt = Paint::default();
+                            pt.anti_alias = true;
+                            pt.shader = Pattern::new(img.as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, 1.0, ts);
+                            pm.fill_path(&p, &pt, FillRule::Winding, tf, None);
+                        }
+                        _ => {
+                            fill(&mut pm, ix, iy, a, a, 10.0 * s, [255, 255, 255, 40]);
+                            texts.push(mk(&glyph(0xEC4F), Font::IconLarge, [ix, iy, a, a], DWRITE_TEXT_ALIGNMENT_CENTER, white));
+                        }
+                    }
+                    let tx = ix + a + 14.0 * s;
+                    let tw = cx + cw - 14.0 * s - tx;
+                    let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
+                    let mut ty = iy + a / 2.0 - if album.is_empty() { 20.0 } else { 29.0 } * s;
+                    texts.push(mk(title, Font::Bold, [tx, ty, tw, 20.0 * s], lead, white));
+                    ty += 22.0 * s;
+                    texts.push(mk(artist, Font::Body, [tx, ty, tw, 18.0 * s], lead, soft));
+                    if !album.is_empty() {
+                        ty += 18.0 * s;
+                        texts.push(mk(album, Font::Small, [tx, ty, tw, 16.0 * s], lead, [1.0, 1.0, 1.0, 0.58]));
+                    }
+                    // Barra de progresso (arrastável).
+                    let sy = iy + a + 20.0 * s;
+                    let (tl, tr) = (cx + 18.0 * s, cx + cw - 18.0 * s);
+                    if let Some(pv) = progress {
+                        let v = match self.drag {
+                            Some((d, v)) if d == *seek => v,
+                            _ => pv.clamp(0.0, 1.0),
+                        };
+                        let th = 4.0 * s;
+                        fill(&mut pm, tl, sy - th / 2.0, tr - tl, th, th / 2.0, [255, 255, 255, 70]);
+                        fill(&mut pm, tl, sy - th / 2.0, (v * (tr - tl)).max(th), th, th / 2.0, [255, 255, 255, 235]);
+                        let kr = if self.drag.is_some_and(|(d, _)| d == *seek) { 7.0 } else { 5.0 } * s;
+                        fill(&mut pm, tl + v * (tr - tl) - kr, sy - kr, 2.0 * kr, 2.0 * kr, kr, [255, 255, 255, 255]);
+                        zones.push(Zone { x: tl - 6.0 * s, y: sy - 11.0 * s, w: tr - tl + 12.0 * s, h: 22.0 * s, radius: 0.0, kind: ZoneKind::Slider(*seek, tl, tr) });
+                        texts.push(mk(&times.0, Font::Small, [tl, sy + 7.0 * s, 70.0 * s, 16.0 * s], lead, soft));
+                        texts.push(mk(&times.1, Font::Small, [tr - 70.0 * s, sy + 7.0 * s, 70.0 * s, 16.0 * s], DWRITE_TEXT_ALIGNMENT_TRAILING, soft));
+                    }
+                    // Anterior / tocar / próxima, centrados.
+                    let (bs, gap) = (44.0 * s, 20.0 * s);
+                    let by = sy + 26.0 * s;
+                    let mid = cx + cw / 2.0;
+                    let play = if *playing { 0xE769 } else { 0xE768 };
+                    for (k, (g, bid)) in [(0xE892u16, buttons[0]), (play, buttons[1]), (0xE893, buttons[2])].into_iter().enumerate() {
+                        let bx = mid - bs / 2.0 + (k as f32 - 1.0) * (bs + gap);
+                        if k == 1 {
+                            fill(&mut pm, bx, by, bs, bs, bs / 2.0, [255, 255, 255, 46]);
+                        }
+                        zones.push(Zone { x: bx, y: by, w: bs, h: bs, radius: bs / 2.0, kind: ZoneKind::Click(bid) });
+                        texts.push(mk(&glyph(g), Font::IconLarge, [bx, by, bs, bs], DWRITE_TEXT_ALIGNMENT_CENTER, white));
+                    }
                 }
                 Widget::Button { id: bid, text: t, primary } => {
                     let (by, bh) = (y + 4.0 * s, 32.0 * s);
@@ -1752,12 +1908,16 @@ impl Panel {
     fn present(&self) {
         let Some(buf) = &self.buf else { return };
         let (m, mt) = self.margins();
-        let dy = (-(1.0 - self.t) * SLIDE * self.scale).round() as i32;
+        let dy = if self.rise {
+            ((1.0 - self.t) * RISE_SLIDE * self.scale).round() as i32
+        } else {
+            (-(1.0 - self.t) * SLIDE * self.scale).round() as i32
+        };
         unsafe {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: (self.t * 255.0).round() as u8,
+                SourceConstantAlpha: (self.fade.clamp(0.0, 1.0) * 255.0).round() as u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let pos = POINT { x: self.x - m as i32, y: self.y - mt as i32 + dy };
@@ -1783,19 +1943,90 @@ impl Panel {
             );
         }
         if let Some(fx) = &self.glass_fx {
-            fx.set_opacity(self.t);
+            fx.placed();
+            fx.set_opacity(self.fade.clamp(0.0, 1.0));
         }
     }
 
-    fn animate(&mut self) {
-        let p = (self.start.elapsed().as_secs_f32() * 1000.0 / ANIM_MS).min(1.0);
-        self.t = 1.0 - (1.0 - p).powi(3);
-        self.present();
-        if p >= 1.0 {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
-            }
+    /// Foto do painel (sem a sombra), retângulo dele na tela e o raio, para o bloco.
+    fn image(&self) -> Option<(RECT, usize, usize, Vec<u32>, f32)> {
+        let buf = self.buf.as_ref()?;
+        let (m, mt) = self.margins();
+        let (w, h) = (self.w.max(0) as usize, self.h.max(0) as usize);
+        let (ox, oy) = (m as usize, mt as usize);
+        let bw = buf.w as usize;
+        if w == 0 || h == 0 || ox + w > bw || oy + h > buf.h as usize {
+            return None;
         }
+        let src = unsafe { std::slice::from_raw_parts(buf.bits as *const u32, bw * buf.h as usize) };
+        let mut px = Vec::with_capacity(w * h);
+        for y in oy..oy + h {
+            px.extend_from_slice(&src[y * bw + ox..y * bw + ox + w]);
+        }
+        let rect = RECT { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h };
+        let radius = if self.content.liquid() { LIQUID_RADIUS } else { RADIUS } * self.scale;
+        Some((rect, w, h, px, radius))
+    }
+
+    /// De onde o bloco sai: o que o conteúdo disser, ou o item.
+    fn block_origin(&self) -> RECT {
+        self.content.origin().unwrap_or(self.item)
+    }
+
+    fn duration(&self) -> f32 {
+        match (self.rise, self.closing) {
+            (false, _) => ANIM_MS,
+            (true, false) => RISE_MS,
+            (true, true) => RISE_OUT_MS,
+        }
+    }
+
+    /// Um quadro da animação. `true` = terminou.
+    fn animate(&mut self) -> bool {
+        // Bloco: só chega aqui para mostrar o painel no fim (ver `reveal`).
+        if self.block {
+            self.t = 1.0;
+            self.fade = 1.0;
+            self.present();
+            return true;
+        }
+        let p = (self.start.elapsed().as_secs_f32() * 1000.0 / self.duration()).min(1.0);
+        if !self.rise {
+            self.t = 1.0 - (1.0 - p).powi(3);
+            self.fade = self.t;
+        } else if !self.closing {
+            // Desacelera forte no fim (quinta potência), como o "decelerate" do Fluent;
+            // a opacidade chega antes, para o movimento ficar visível o tempo todo.
+            self.t = 1.0 - (1.0 - p).powi(5);
+            self.fade = 1.0 - (1.0 - (p * 1.8).min(1.0)).powi(2);
+        } else {
+            // Fechar: acelera para baixo e some.
+            self.t = 1.0 - p * p * p;
+            self.fade = 1.0 - p * p;
+        }
+        self.present();
+        p >= 1.0
+    }
+
+    /// Começa a animação: uma thread espera cada atualização da tela e posta um quadro.
+    fn start_anim(&mut self) {
+        self.start = Instant::now();
+        let hwnd = self.hwnd.0 as isize;
+        let total = std::time::Duration::from_secs_f32(self.duration() / 1000.0 + 0.05);
+        std::thread::spawn(move || {
+            let begin = Instant::now();
+            let h = HWND(hwnd as *mut c_void);
+            while begin.elapsed() < total {
+                if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(7));
+                }
+                unsafe {
+                    if !IsWindow(Some(h)).as_bool() || PostMessageW(Some(h), WM_ANIM_TICK, WPARAM(0), LPARAM(0)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Ponto do mouse (cliente da janela) em coordenadas do painel.
@@ -2020,6 +2251,7 @@ impl Drop for Panel {
         }
         if current {
             crate::topbar::panel_visibility_changed();
+            sync_lift();
         }
     }
 }
@@ -2034,6 +2266,30 @@ fn take() -> Result<Option<Panel>, ()> {
     PANEL.with(|p| p.try_borrow_mut().map(|mut g| g.take()).map_err(|_| ()))
 }
 
+/// Fecha `p` animando: para o resto do app ele já está fechado (sai de OPEN_*), a janela
+/// deixa o mouse passar e é destruída no fim da animação.
+fn fade_out(mut p: Panel) {
+    OPEN_HWND.with(|h| h.set(0));
+    OPEN_ITEM.with(|o| o.set(None));
+    GUEST_PID.with(|g| g.set(0));
+    GUEST_AT.with(|g| g.set(None));
+    GUEST_MOVED.with(|g| g.set(0));
+    unsafe {
+        let _ = KillTimer(Some(p.hwnd), TIMER_WATCH);
+        for h in [p.hwnd, p.glass] {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize);
+        }
+    }
+    p.closing = true;
+    p.start_anim();
+    // Um fantasma por vez: o anterior (se ainda descia) some na hora.
+    let old = CLOSING.with(|c| c.borrow_mut().replace(p));
+    drop(old);
+    crate::topbar::panel_visibility_changed();
+    sync_lift();
+}
+
 fn close_now(restore: bool) {
     let Ok(taken) = take() else {
         // Emprestado: o wndproc fecha assim que o evento em andamento terminar.
@@ -2045,6 +2301,19 @@ fn close_now(restore: bool) {
             if restore && GetForegroundWindow() == p.hwnd && IsWindow(Some(p.prev_fg)).as_bool() {
                 let _ = SetForegroundWindow(p.prev_fg);
             }
+        }
+        // Bloco: a foto volta para o item e o painel some já (antes de destruir, para não
+        // haver quadro vazio).
+        if p.block && !p.closing {
+            if let Some((rect, w, h, px, radius)) = p.image() {
+                crate::minimize::ui_morph(false, rect, p.block_origin(), w, h, px, radius, None);
+            }
+            drop(p);
+            return;
+        }
+        if p.rise && !p.closing {
+            fade_out(p);
+            return;
         }
         drop(p);
     }
@@ -2073,21 +2342,35 @@ pub fn toggle(key: &'static str, item: RECT, make: impl FnOnce() -> Box<dyn Pane
 fn open(key: &'static str, item: RECT, content: Box<dyn PanelContent>, prev_fg: HWND) {
     // Pedido de fechar que ficou de um painel anterior não vale para este.
     CLOSE_PENDING.with(|c| c.set(None));
+    let passive = !content.activate();
+    PASSIVE.with(|c| c.set(passive));
     let Ok(mut p) = Panel::new(key, item, content, prev_fg) else { return };
+    p.block = crate::minimize::block_ui();
+    if p.block {
+        // Fica no lugar, invisível, até o bloco chegar (já recebe o teclado).
+        p.t = 1.0;
+    }
     p.rebuild();
     let hwnd = p.hwnd;
     unsafe {
         let _ = ShowWindow(p.glass, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(Some(hwnd), TIMER_ANIM, 8, None);
     }
-    p.start = Instant::now();
+    let started = p.block
+        && p.image().is_some_and(|(rect, w, h, px, radius)| {
+            let raw = hwnd.0 as isize;
+            crate::minimize::ui_morph(true, rect, p.block_origin(), w, h, px, radius, Some(Box::new(move || reveal(raw))))
+        });
+    if !started {
+        p.block = false;
+        p.start_anim();
+    }
     OPEN_HWND.with(|h| h.set(hwnd.0 as isize));
     OPEN_ITEM.with(|o| o.set(Some((key, item))));
     PANEL.with(|c| *c.borrow_mut() = Some(p));
     // Ativa para receber o teclado; fecha ao perder a ativação (WM_ACTIVATE).
     unsafe {
-        if !SetForegroundWindow(hwnd).as_bool() {
+        if !passive && !SetForegroundWindow(hwnd).as_bool() {
             // Negado (ex.: aberto pela tecla Win, sem clique no dock): pega a fila de entrada
             // da janela em foco emprestada, que aí o Windows deixa trocar.
             let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
@@ -2103,6 +2386,34 @@ fn open(key: &'static str, item: RECT, content: Box<dyn PanelContent>, prev_fg: 
         SetTimer(Some(hwnd), TIMER_WATCH, 50, None);
     }
     crate::topbar::panel_visibility_changed();
+    sync_lift();
+}
+
+/// O bloco chegou: mostra o painel de verdade no lugar dele.
+fn reveal(raw: isize) {
+    let show = |p: &mut Panel| {
+        if p.hwnd.0 as isize == raw {
+            p.fade = 1.0;
+            p.t = 1.0;
+            p.present();
+        }
+    };
+    if with_panel(show).is_none() {
+        // Emprestado (evento em andamento): termina pela animação normal, já no fim.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut c_void)), WM_ANIM_TICK, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Lançador aberto ou não: avisa o dock (sobe com mola enquanto ele estiver aberto).
+fn sync_lift() {
+    let on = OPEN_ITEM.with(|o| o.get()).is_some_and(|(k, _)| k == "launcher");
+    unsafe {
+        if let Ok(dock) = FindWindowW(w!("ArcDockWin"), None) {
+            let _ = PostMessageW(Some(dock), crate::WM_DOCK_LIFT, WPARAM(on as usize), LPARAM(0));
+        }
+    }
 }
 
 /// Painel sem ativação: fecha com Esc, com o primeiro plano mudando para outra janela ou com
@@ -2186,6 +2497,14 @@ pub fn is_open_in(key: &str, area: RECT) -> bool {
     })
 }
 
+/// Retângulo na tela da janela do painel `key` (com a margem da sombra), se ele está aberto.
+pub fn window_rect(key: &str) -> Option<RECT> {
+    let hwnd = with_panel(|p| (p.key == key).then_some(p.hwnd)).flatten()?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(r)
+}
+
 /// Se há algum painel aberto.
 pub fn any_open() -> bool {
     with_panel(|_| ()).is_some()
@@ -2224,6 +2543,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_ANIM_TICK {
+            if OPEN_HWND.with(|h| h.get()) == hwnd.0 as isize {
+                with_panel(|p| p.animate());
+            } else {
+                let done = CLOSING.with(|c| {
+                    let mut g = c.borrow_mut();
+                    match g.as_mut() {
+                        Some(p) if p.hwnd == hwnd => p.animate(),
+                        _ => false,
+                    }
+                });
+                if done {
+                    let p = CLOSING.with(|c| c.borrow_mut().take());
+                    drop(p);
+                }
+            }
+            return LRESULT(0);
+        }
         // Só a janela do painel aberto reage (a antiga, na troca, ainda recebe mensagens).
         if OPEN_HWND.with(|h| h.get()) != hwnd.0 as isize {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2283,13 +2620,28 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                let up = (wp.0 >> 16) as i16 > 0;
-                with_panel(|p| p.emit(Event::Key(if up { VK_UP.0 } else { VK_DOWN.0 })));
+                let delta = (wp.0 >> 16) as i16 as i32;
+                with_panel(|p| {
+                    if p.content.wheel_scrolls() {
+                        // 40 unidades = 1 linha (3 linhas por "clique" da roda, como o Windows).
+                        p.wheel += delta;
+                        let lines = p.wheel / 40;
+                        if lines != 0 {
+                            p.wheel -= lines * 40;
+                            p.emit(Event::Scroll(-lines));
+                        }
+                    } else {
+                        p.emit(Event::Key(if delta > 0 { VK_UP.0 } else { VK_DOWN.0 }));
+                    }
+                });
                 LRESULT(0)
             }
             WM_CHAR => {
                 with_panel(|p| p.char(wp.0 as u16));
                 LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE if PASSIVE.with(|c| c.get()) => {
+                LRESULT(windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE as isize)
             }
             WM_ACTIVATE => {
                 // Perdeu a ativação (clique fora, Alt+Tab...): fecha depois, fora daqui. Com um
@@ -2301,10 +2653,6 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_PANEL_CLOSE => {
                 close_now(lp.0 != 0);
-                LRESULT(0)
-            }
-            WM_TIMER if wp.0 == TIMER_ANIM => {
-                with_panel(|p| p.animate());
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_WATCH => {

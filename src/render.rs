@@ -77,11 +77,15 @@ impl Theme {
         let liquid = crate::config::liquid_glass();
         // Liquid Glass: o vidro fica mais transparente (o fundo desfocado aparece mais) e com
         // um véu branco no lugar do cinza; quem dá o "volume" é o brilho desenhado em `glass_sheen`.
-        let tint = match (liquid, light) {
+        let mut tint = match (liquid, light) {
             (false, _) => tint,
             (true, true) => [255, 255, 255, (alpha as f32 * 0.6) as u8],
             (true, false) => [30, 30, 34, (alpha as f32 * 0.55) as u8],
         };
+        // Cor da tinta escolhida nas Configurações (só o matiz; a opacidade segue a mesma).
+        if let Some([r, g, b]) = crate::config::glass_tint() {
+            tint = [r, g, b, tint[3]];
+        }
         Self { tint, border, dot, divider, sheen, accent: accent.unwrap_or(dot), light, liquid }
     }
 }

@@ -5,9 +5,10 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::Instant;
 
-use tiny_skia::{PixmapMut, Rect, Stroke, Transform};
+use tiny_skia::{PathBuilder, PixmapMut, Rect, Stroke, Transform};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -32,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, w};
 
 use crate::animcfg::{self, Effect};
+use crate::animprof::{self, Profile};
+use crate::glassprof;
 use crate::config::{self, Module, Slot, Zone as BarZone};
 use crate::i18n::tr;
 use crate::panel::{self, Buffer, Font, Palette, Text, TextOp, WHITE, paint, rgba};
@@ -41,13 +44,18 @@ const URL: &str = "https://github.com/claudsondouglas/ArcDockWin";
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Área interna da janela e largura da barra lateral (px antes da escala).
 const WIDTH: f32 = 820.0;
-const HEIGHT: f32 = 620.0;
+const HEIGHT: f32 = 680.0;
 const SIDEBAR: f32 = 230.0;
 const ROW: f32 = 60.0;
 /// Linhas mais baixas na página da barra do topo (cabe tudo sem rolagem).
 const ROW_COMPACT: f32 = 48.0;
 const LOOK_PAGE: usize = 1;
 const BAR_PAGE: usize = 3;
+const ANIM_PAGE: usize = 2;
+/// Editor da animação Bloco: abas + gráfico da curva e prévia ao vivo.
+const EDITOR_H: f32 = 216.0;
+/// Timer da prévia ao vivo (~60 quadros/s).
+const PREVIEW_TIMER: usize = 7;
 const CARD_RADIUS: f32 = 10.0;
 
 /// Seções da barra lateral: nome e glifo (Segoe Fluent Icons).
@@ -69,10 +77,22 @@ enum Opt {
     Trash,
     TaskbarMode,
     LiquidGlass,
+    OwnBlur,
+    GlassBlur,
+    GlassSat,
+    GlassBright,
     TopbarEnabled,
     DockAllMonitors,
     Previews,
     Anim,
+    /// Editor da animação Bloco (vale para a aba escolhida: abrir ou minimizar).
+    AnimDur,
+    AnimRound,
+    AnimSquare,
+    AnimBlur,
+    AnimFade,
+    AnimSpring,
+    AnimLight,
     Clock24,
     ClockSeconds,
     ClockDate,
@@ -99,6 +119,21 @@ enum Act {
     ModOn(Module),
     ModZone(Module, BarZone),
     ModMove(Module, i32),
+    /// Editor da animação: aba (true = minimizar), restaurar o padrão e ponto da curva
+    /// (índice, topo e base do gráfico, para o arrasto vertical).
+    AnimTab(bool),
+    AnimReset,
+    /// Predefinições da animação: usar, apagar e salvar o ajuste atual (pede o nome).
+    PresetApply(usize),
+    PresetDelete(usize),
+    PresetSave,
+    /// Cor da tinta do vidro: índice em `glassprof::TINTS` (o último é a cor de destaque do Windows).
+    Tint(usize),
+    /// Predefinições do vidro: usar, apagar e salvar o ajuste atual.
+    GlassApply(usize),
+    GlassDelete(usize),
+    GlassSave,
+    AnimPoint(usize, f32, f32),
 }
 
 enum Row {
@@ -117,6 +152,12 @@ enum Row {
     Update(String, String, bool),
     /// Módulo da barra; pode subir / descer dentro da zona.
     Module(Slot, bool, bool),
+    /// Predefinição da animação: nome, posição na lista e se é a que está em uso.
+    Preset(String, usize, bool),
+    /// Predefinição do vidro: nome, posição na lista e se é a que está em uso.
+    GlassPreset(String, usize, bool),
+    /// Escolha da cor do vidro (texto da linha).
+    Swatches(&'static str),
 }
 
 enum Block {
@@ -124,6 +165,8 @@ enum Block {
     Card(Vec<Row>),
     /// Esquema da barra do topo: as três zonas com os módulos visíveis.
     Preview,
+    /// Editor da animação Bloco: curva de velocidade e prévia ao vivo.
+    AnimEditor,
 }
 
 struct Zone {
@@ -146,6 +189,14 @@ struct Win {
     /// Área com o foco do teclado (só aparece depois do Tab).
     focus: Option<usize>,
     tracking: bool,
+    /// Arrastando um ponto da curva da animação: índice, topo e base do gráfico.
+    curve: Option<(usize, f32, f32)>,
+    /// Relógio da prévia ao vivo e se o timer dela está ligado.
+    born: Instant,
+    timer: bool,
+    /// Rolagem do conteúdo (px) e o máximo dela (conteúdo mais alto que a janela).
+    scroll: f32,
+    max_scroll: f32,
 }
 
 thread_local! {
@@ -154,6 +205,32 @@ thread_local! {
 
 /// Janela aberta (HWND como número; 0 = fechada), para o dock listá-la como app.
 static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
+/// Aba do editor de animação: false = abrir, true = minimizar.
+static EDIT_MIN: AtomicBool = AtomicBool::new(false);
+
+fn edit_min() -> bool {
+    EDIT_MIN.load(Ordering::Relaxed)
+}
+
+/// Curva de velocidade da aba atual.
+fn curve_of(p: &Profile) -> [f32; animprof::POINTS] {
+    if edit_min() { p.min_speed } else { p.open_speed }
+}
+
+/// Muda um ponto da curva da aba atual; `save`: grava no disco.
+fn set_point(i: usize, v: f32, save: bool) {
+    let mut p = animprof::get();
+    let c = if edit_min() { &mut p.min_speed } else { &mut p.open_speed };
+    if let Some(x) = c.get_mut(i) {
+        *x = (v * 50.0).round().clamp(1.0, 50.0) / 50.0;
+    }
+    animprof::set(p, save);
+}
+
+/// Duração (ms) da aba atual.
+fn anim_ms(p: &Profile) -> f32 {
+    if edit_min() { p.min_ms } else { p.open_ms }
+}
 
 pub fn hwnd() -> HWND {
     HWND(HWND_OPEN.load(Ordering::Relaxed) as *mut c_void)
@@ -173,6 +250,9 @@ fn px_slider(o: Opt) -> Option<(f32, f32, fn() -> f32, fn(f32))> {
         Opt::Padding => (2.0, 24.0, config::dock_padding, config::set_dock_padding),
         Opt::Gap => (0.0, 24.0, config::icon_gap, config::set_icon_gap),
         Opt::Margin => (0.0, 32.0, config::dock_margin, config::set_dock_margin),
+        Opt::GlassBlur => (0.0, 100.0, config::glass_blur, config::set_glass_blur),
+        Opt::GlassSat => (0.0, 200.0, config::glass_sat, config::set_glass_sat),
+        Opt::GlassBright => (-50.0, 50.0, config::glass_bright, config::set_glass_bright),
         _ => return None,
     })
 }
@@ -182,24 +262,46 @@ fn value(o: Opt) -> f32 {
     if let Some((min, max, get, _)) = px_slider(o) {
         return (get() - min) / (max - min);
     }
+    let p = animprof::get();
     match o {
         Opt::MagnifySize => (config::magnify_scale() - 1.1) / 0.9,
+        Opt::AnimDur => (anim_ms(&p) - 100.0) / 900.0,
+        Opt::AnimRound => p.round / 0.5,
+        Opt::AnimSquare => p.square,
+        Opt::AnimBlur => p.blur / 3.0,
+        Opt::AnimFade => (p.fade - 0.3) / 0.68,
+        Opt::AnimSpring => p.spring,
         _ => 0.0,
     }
 }
 
 /// Passo do teclado em cada controle deslizante (1 px ou 1%; 0,05×).
 fn step(o: Opt) -> f32 {
-    match px_slider(o) {
-        Some((min, max, ..)) => 1.0 / (max - min),
-        None => 0.05 / 0.9,
+    match (o, px_slider(o)) {
+        (_, Some((min, max, ..))) => 1.0 / (max - min),
+        (Opt::AnimDur, _) => 10.0 / 900.0,
+        (Opt::AnimRound | Opt::AnimSquare | Opt::AnimBlur | Opt::AnimFade | Opt::AnimSpring, _) => 0.05,
+        _ => 0.05 / 0.9,
     }
 }
 
 /// Texto do valor ao lado do controle deslizante.
 fn slider_label(o: Opt) -> String {
+    let p = animprof::get();
+    let pct = |v: f32| format!("{}%", (v * 100.0).round());
     match o {
         Opt::Opacity => format!("{}%", config::dock_opacity()),
+        Opt::GlassBlur => format!("{}%", config::glass_blur()),
+        Opt::GlassSat => format!("{}%", config::glass_sat()),
+        Opt::GlassBright => format!("{:+}", config::glass_bright()),
+        Opt::AnimDur => format!("{} ms", anim_ms(&p).round()),
+        Opt::AnimRound => pct(p.round / 0.5),
+        Opt::AnimSquare => pct(p.square),
+        Opt::AnimBlur if p.blur < 0.01 => tr("Sem"),
+        Opt::AnimBlur => format!("{}×", decimal(p.blur)),
+        Opt::AnimFade => pct(p.fade),
+        Opt::AnimSpring if p.spring < 0.01 => tr("Desligada"),
+        Opt::AnimSpring => pct(p.spring),
         _ => px_slider(o).map(|(_, _, get, _)| format!("{} px", get())).unwrap_or_default(),
     }
 }
@@ -207,6 +309,41 @@ fn slider_label(o: Opt) -> String {
 /// Muda um controle deslizante e aplica no dock; `reload`: recarrega os ícones (fim do arrasto).
 fn slide(o: Opt, v: f32, reload: bool) {
     let v = v.clamp(0.0, 1.0);
+    // Editor da animação: só o perfil muda (vale na próxima animação); grava no fim do arrasto.
+    let mut p = animprof::get();
+    let anim = match o {
+        Opt::AnimDur => {
+            let ms = (100.0 + v * 900.0) / 10.0;
+            let ms = ms.round() * 10.0;
+            if edit_min() { p.min_ms = ms } else { p.open_ms = ms }
+            true
+        }
+        Opt::AnimRound => {
+            p.round = (v * 20.0).round() / 20.0 * 0.5;
+            true
+        }
+        Opt::AnimSquare => {
+            p.square = (v * 20.0).round() / 20.0;
+            true
+        }
+        Opt::AnimBlur => {
+            p.blur = (v * 30.0).round() / 10.0;
+            true
+        }
+        Opt::AnimFade => {
+            p.fade = 0.3 + (v * 68.0).round() / 100.0;
+            true
+        }
+        Opt::AnimSpring => {
+            p.spring = (v * 20.0).round() / 20.0;
+            true
+        }
+        _ => false,
+    };
+    if anim {
+        animprof::set(p, reload);
+        return;
+    }
     let changed = match o {
         o if px_slider(o).is_some() => {
             let (min, max, get, set) = px_slider(o).unwrap();
@@ -229,6 +366,23 @@ fn slide(o: Opt, v: f32, reload: bool) {
     };
     if changed || reload {
         crate::apply_settings(reload);
+        if matches!(o, Opt::GlassBlur | Opt::GlassSat | Opt::GlassBright | Opt::Opacity) {
+            crate::topbar::settings_changed();
+        }
+    }
+}
+
+/// Dock, painéis e barra releem os ajustes do vidro.
+fn glass_changed() {
+    crate::apply_settings(false);
+    crate::topbar::settings_changed();
+}
+
+/// Cor `i` da lista de tintas (o último é a cor de destaque do Windows).
+fn tint_color(i: usize) -> Option<[u8; 3]> {
+    match glassprof::TINTS.get(i) {
+        Some((_, c)) => *c,
+        None => crate::accent_color().map(|a| [a[0], a[1], a[2]]),
     }
 }
 
@@ -242,6 +396,7 @@ fn toggle(o: Opt) {
             config::set_autohide(!config::autohide());
             crate::apply_settings(false);
         }
+        Opt::AnimLight => config::set_light_anim(!config::light_anim()),
         Opt::Downloads => {
             config::set_show_downloads(!config::show_downloads());
             crate::apply_settings(false);
@@ -249,6 +404,11 @@ fn toggle(o: Opt) {
         Opt::Trash => {
             config::set_show_trash(!config::show_trash());
             crate::apply_settings(false);
+        }
+        Opt::OwnBlur => {
+            config::set_own_blur(!crate::glass::own_active());
+            crate::apply_settings(false);
+            crate::topbar::settings_changed();
         }
         Opt::TaskbarMode => crate::set_taskbar_mode(!config::taskbar_mode()),
         Opt::LiquidGlass => {
@@ -299,7 +459,22 @@ fn toggle(o: Opt) {
                 crate::update::check_now();
             }
         }
-        Opt::IconSize | Opt::MagnifySize | Opt::Radius | Opt::Opacity | Opt::Padding | Opt::Gap | Opt::Margin => {}
+        Opt::IconSize
+        | Opt::MagnifySize
+        | Opt::Radius
+        | Opt::Opacity
+        | Opt::Padding
+        | Opt::Gap
+        | Opt::Margin
+        | Opt::GlassBlur
+        | Opt::GlassSat
+        | Opt::GlassBright
+        | Opt::AnimDur
+        | Opt::AnimRound
+        | Opt::AnimSquare
+        | Opt::AnimBlur
+        | Opt::AnimFade
+        | Opt::AnimSpring => {}
     }
 }
 
@@ -307,7 +482,12 @@ fn toggle(o: Opt) {
 fn run(act: Act) {
     match act {
         Act::Page(i) => {
-            with_win(|w| w.page = i);
+            with_win(|w| {
+                if w.page != i {
+                    w.scroll = 0.0;
+                }
+                w.page = i;
+            });
         }
         Act::Toggle(o) => toggle(o),
         Act::Effect(e) => {
@@ -338,7 +518,28 @@ fn run(act: Act) {
             crate::apps::import_taskbar_pins();
             crate::reload_pins();
         }
-        Act::Slider(..) => {}
+        Act::AnimTab(min) => EDIT_MIN.store(min, Ordering::Relaxed),
+        Act::AnimReset => animprof::set(animprof::DEFAULT, true),
+        Act::PresetApply(i) => {
+            if let Some((_, p)) = animprof::presets().into_iter().nth(i) {
+                animprof::set(p, true);
+            }
+        }
+        Act::PresetDelete(i) => animprof::delete_preset(i),
+        Act::PresetSave => preset_name_panel(false),
+        Act::Tint(i) => {
+            config::set_glass_tint(tint_color(i));
+            glass_changed();
+        }
+        Act::GlassApply(i) => {
+            if let Some((_, p)) = glassprof::presets().into_iter().nth(i) {
+                glassprof::apply(&p);
+                glass_changed();
+            }
+        }
+        Act::GlassDelete(i) => glassprof::delete_preset(i),
+        Act::GlassSave => preset_name_panel(true),
+        Act::Slider(..) | Act::AnimPoint(..) => {}
     }
 }
 
@@ -401,10 +602,34 @@ fn blocks(page: usize) -> Vec<Block> {
                 ]),
                 Block::Card(vec![Row::ToggleSub(
                     Opt::LiquidGlass,
-                    "Liquid Glass",
+                    "Liquid Glass (beta)",
                     "Vidro mais claro, com brilho nas bordas e reflexo, como no macOS Tahoe",
                     config::liquid_glass(),
                 )]),
+                Block::Card(vec![Row::ToggleSub(
+                    Opt::OwnBlur,
+                    "Desfoque próprio (beta)",
+                    "Para quem está com os efeitos de transparência do Windows desligados. Pode reduzir o desempenho e o dock some de prints e gravações",
+                    crate::glass::own_active(),
+                )]),
+                Block::Label("Personalizar o vidro"),
+                Block::Card(vec![
+                    slider(Opt::GlassBlur, "Intensidade do desfoque"),
+                    slider(Opt::GlassSat, "Saturação do fundo"),
+                    slider(Opt::GlassBright, "Brilho do fundo"),
+                    Row::Swatches("Cor do vidro"),
+                ]),
+                Block::Label("Predefinições de vidro"),
+                Block::Card({
+                    let cur = glassprof::get();
+                    let mut rows: Vec<Row> = glassprof::presets()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (name, p))| Row::GlassPreset(name, i, p == cur))
+                        .collect();
+                    rows.push(Row::Button("Salvar o vidro atual", "Salvar como…", Act::GlassSave));
+                    rows
+                }),
                 Block::Card(vec![Row::ToggleSub(
                     Opt::TaskbarMode,
                     "Modo barra de tarefas",
@@ -413,9 +638,37 @@ fn blocks(page: usize) -> Vec<Block> {
                 )]),
             ]
         }
-        2 => {
+        ANIM_PAGE => {
             let on = animcfg::enabled();
-            vec![Block::Card(vec![Row::Toggle(Opt::Anim, "Animação ao minimizar janelas", on), Row::Effect(on)])]
+            let mut out = vec![Block::Card(vec![
+                Row::Toggle(Opt::Anim, "Animação ao minimizar janelas", on),
+                Row::Effect(on),
+                Row::ToggleSub(Opt::AnimLight, "Modo leve", "Sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos", config::light_anim()),
+            ])];
+            // Editor só para o Bloco (os outros efeitos têm forma fixa).
+            if on && animcfg::effect() == Effect::Block {
+                let slider = |o: Opt, t: &'static str| Row::Slider(o, t, value(o), slider_label(o), true);
+                out.push(Block::AnimEditor);
+                out.push(Block::Card(vec![
+                    slider(Opt::AnimSpring, "Mola (estilo Apple)"),
+                    slider(Opt::AnimDur, if edit_min() { "Duração do minimizar" } else { "Duração do abrir" }),
+                    slider(Opt::AnimRound, "Arredondamento do bloco"),
+                    slider(Opt::AnimSquare, "Bloco quadrado"),
+                    slider(Opt::AnimBlur, "Desfoque de movimento"),
+                    slider(Opt::AnimFade, "Começa a sumir em"),
+                ]));
+                // Predefinições: as salvas (clique usa) e salvar o ajuste atual com um nome.
+                let cur = animprof::get();
+                let mut rows: Vec<Row> = animprof::presets()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, p))| Row::Preset(name, i, animprof::same(&p, &cur)))
+                    .collect();
+                rows.push(Row::Button("Salvar o ajuste atual", "Salvar como…", Act::PresetSave));
+                out.push(Block::Label("Predefinições"));
+                out.push(Block::Card(rows));
+            }
+            out
         }
         BAR_PAGE => {
             // Desligada, a barra não existe: só o interruptor (e o aviso sobre a bandeja).
@@ -509,6 +762,8 @@ impl Win {
         let glyph = |g: u16| String::from_utf16_lossy(&[g]);
         let (lead, trail, center) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER);
         let mut zones = Vec::new();
+        let hot_act = self.hot.and_then(|i| self.zones.get(i)).map(|z| z.act);
+        let mut animating = false;
 
         // Barra lateral: seção atual com fundo realçado e um traço na cor de destaque.
         let side = SIDEBAR * s;
@@ -527,7 +782,12 @@ impl Win {
         let (cx, cr) = (side + 8.0 * s, bw as f32 - 28.0 * s);
         let cw = cr - cx;
         text(&tr(PAGES[self.page].0), Font::Header, [cx + 4.0 * s, 10.0 * s, cw, 48.0 * s], lead, pal.ink);
-        let mut y = 72.0 * s;
+        // Conteúdo rola por baixo do título: o que passa para cima de `head` é cortado.
+        let head = 60.0 * s;
+        // Textos já postos: glifo e nome de cada seção e o título.
+        let first_text = 2 * PAGES.len() + 1;
+        let first_zone = zones.len();
+        let mut y = 72.0 * s - self.scroll;
         for block in blocks(self.page) {
             let rows = match block {
                 Block::Label(t) => {
@@ -540,9 +800,17 @@ impl Win {
                     y += 44.0 * s + 16.0 * s;
                     continue;
                 }
+                Block::AnimEditor => {
+                    let clock = self.born.elapsed().as_secs_f32();
+                    let drag = self.curve.map(|c| c.0);
+                    editor(&mut pm, &mut text, &pal, [cx, y, cw, EDITOR_H * s], s, &mut zones, hot_act, drag, clock);
+                    animating = true;
+                    y += EDITOR_H * s + 16.0 * s;
+                    continue;
+                }
                 Block::Card(rows) => rows,
             };
-            let rh = if self.page == BAR_PAGE { ROW_COMPACT } else { ROW } * s;
+            let rh = if self.page == BAR_PAGE || self.page == ANIM_PAGE { ROW_COMPACT } else { ROW } * s;
             let card = [cx, y, cw, rows.len() as f32 * rh];
             fill(&mut pm, card, CARD_RADIUS * s, pal.card);
             stroke(&mut pm, [cx + 0.5, y + 0.5, cw - 1.0, card[3] - 1.0], CARD_RADIUS * s - 0.5, pal.card_line, 1.0);
@@ -583,9 +851,10 @@ impl Win {
                         text(value, Font::Body, [rx - vw, ry, vw, rh], trail, ink);
                     }
                     Row::Effect(on) => {
-                        let (sw, sh) = (100.0 * s, 30.0 * s);
-                        let x0 = rx - 2.0 * sw;
-                        fill(&mut pm, [x0, cy - sh / 2.0, 2.0 * sw, sh], 8.0 * s, pal.control);
+                        let (sw, sh) = (84.0 * s, 30.0 * s);
+                        let n = Effect::ALL.len() as f32;
+                        let x0 = rx - n * sw;
+                        fill(&mut pm, [x0, cy - sh / 2.0, n * sw, sh], 8.0 * s, pal.control);
                         for (i, e) in Effect::ALL.into_iter().enumerate() {
                             let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
                             let selected = e == animcfg::effect();
@@ -644,6 +913,59 @@ impl Win {
                         text(&tr(t), Font::Body, label, lead, pal.ink);
                         text(&tr(b), Font::Body, [lx, ry, rx - lx, rh], trail, rgba(pal.accent));
                     }
+                    Row::Preset(name, i, active) => {
+                        // Lixeira à direita; o resto da linha usa a predefinição.
+                        let bw = 30.0 * s;
+                        let del = [rx - bw, cy - bw / 2.0, bw, bw];
+                        zones.push(Zone { r: del, radius: 6.0 * s, act: Act::PresetDelete(*i) });
+                        text(&glyph(0xE74D), Font::Icon, del, center, pal.dim);
+                        let use_r = [whole[0], whole[1], del[0] - 6.0 * s - whole[0], whole[3]];
+                        zones.push(Zone { r: use_r, radius: 8.0 * s, act: Act::PresetApply(*i) });
+                        text(name, Font::Body, [lx, ry, del[0] - lx - 110.0 * s, rh], lead, pal.ink);
+                        let (hint, ink) = if *active { (tr("Em uso ✓"), rgba(pal.accent)) } else { (tr("Usar"), pal.dim) };
+                        text(&hint, Font::Body, [del[0] - 110.0 * s, ry, 100.0 * s, rh], trail, ink);
+                    }
+                    Row::GlassPreset(name, i, active) => {
+                        let bw = 30.0 * s;
+                        let del = [rx - bw, cy - bw / 2.0, bw, bw];
+                        zones.push(Zone { r: del, radius: 6.0 * s, act: Act::GlassDelete(*i) });
+                        text(&glyph(0xE74D), Font::Icon, del, center, pal.dim);
+                        let use_r = [whole[0], whole[1], del[0] - 6.0 * s - whole[0], whole[3]];
+                        zones.push(Zone { r: use_r, radius: 8.0 * s, act: Act::GlassApply(*i) });
+                        text(name, Font::Body, [lx, ry, del[0] - lx - 110.0 * s, rh], lead, pal.ink);
+                        let (hint, ink) = if *active { (tr("Em uso ✓"), rgba(pal.accent)) } else { (tr("Usar"), pal.dim) };
+                        text(&hint, Font::Body, [del[0] - 110.0 * s, ry, 100.0 * s, rh], trail, ink);
+                    }
+                    Row::Swatches(t) => {
+                        let n = glassprof::TINTS.len() + 1;
+                        let (d, gap) = (22.0 * s, 9.0 * s);
+                        let x0 = rx - n as f32 * (d + gap) + gap;
+                        let current = config::glass_tint();
+                        for i in 0..n {
+                            let r = [x0 + i as f32 * (d + gap), cy - d / 2.0, d, d];
+                            let color = tint_color(i);
+                            match color {
+                                Some([cr, cg, cb]) => fill(&mut pm, r, d / 2.0, [cr, cg, cb, 255]),
+                                None => {
+                                    fill(&mut pm, r, d / 2.0, pal.control);
+                                    text("A", Font::Bold, r, center, pal.ink);
+                                }
+                            }
+                            // Anel de contorno; o selecionado ganha o anel de destaque.
+                            let selected = color == current;
+                            let ring = if selected { pal.accent } else { pal.card_line };
+                            let grow = if selected { 3.0 * s } else { 0.0 };
+                            stroke(
+                                &mut pm,
+                                [r[0] - grow + 0.5, r[1] - grow + 0.5, d + 2.0 * grow - 1.0, d + 2.0 * grow - 1.0],
+                                (d + 2.0 * grow) / 2.0,
+                                ring,
+                                if selected { 2.0 } else { 1.0 },
+                            );
+                            zones.push(Zone { r: [r[0] - 3.0 * s, r[1] - 3.0 * s, d + 6.0 * s, d + 6.0 * s], radius: d / 2.0, act: Act::Tint(i) });
+                        }
+                        text(&tr(t), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
+                    }
                     Row::Info(t, v) => {
                         text(t, Font::Bold, label, lead, pal.ink);
                         text(v, Font::Body, label, trail, pal.dim);
@@ -666,10 +988,25 @@ impl Win {
             }
             y += card[3] + 16.0 * s;
         }
+        let max_scroll = (y + self.scroll - bh as f32).max(0.0);
+        // Corta no título o que rolou para cima: zonas e textos do conteúdo.
+        let mut kept = zones.split_off(first_zone);
+        kept.retain_mut(|z| {
+            let b = z.r[1] + z.r[3];
+            if b <= head {
+                return false;
+            }
+            if z.r[1] < head {
+                z.r[3] = b - head;
+                z.r[1] = head;
+            }
+            true
+        });
+        zones.extend(kept);
 
         // Realce do mouse (menos na seção atual e nos controles deslizantes) e anel do foco.
         if let Some(z) = self.hot.and_then(|i| zones.get(i))
-            && !matches!(z.act, Act::Slider(..))
+            && !matches!(z.act, Act::Slider(..) | Act::AnimPoint(..))
             && z.act != Act::Page(self.page)
         {
             fill(&mut pm, z.r, z.radius, pal.hover);
@@ -679,9 +1016,51 @@ impl Win {
             let ink = pal.ink.map(|v| (v * 255.0) as u8);
             stroke(&mut pm, [x - 1.0 * s, y - 1.0 * s, w + 2.0 * s, h + 2.0 * s], z.radius + 1.0 * s, ink, 2.0 * s);
         }
+        // Barra de rolagem fininha à direita.
+        if max_scroll > 0.0 {
+            let track = bh as f32 - head - 12.0 * s;
+            let thumb = (track * bh as f32 / (bh as f32 + max_scroll)).max(30.0 * s);
+            let ty = head + (track - thumb) * (self.scroll / max_scroll).min(1.0);
+            fill(&mut pm, [bw as f32 - 10.0 * s, ty, 4.0 * s, thumb], 2.0 * s, pal.strong);
+        }
+        // Apaga o conteúdo que subiu para a faixa do título.
+        {
+            let (x0, rows) = ((side as usize).min(bw as usize), (head as usize).min(bh as usize));
+            let data = pm.data_mut();
+            for row in 0..rows {
+                let o = row * bw as usize * 4;
+                data[o + x0 * 4..o + bw as usize * 4].fill(0);
+            }
+        }
+        for op in texts.iter_mut().skip(first_text) {
+            let [_, ty, _, th] = op.rect;
+            if ty < head {
+                op.clip = Some([side, head, bw as f32, bh as f32]);
+                if ty + th <= head {
+                    op.text.clear();
+                }
+            }
+        }
         self.zones = zones;
         drop(pm);
         self.text.draw(memdc, bw, bh, &texts);
+        self.max_scroll = max_scroll;
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+            self.redraw();
+            return;
+        }
+        // Prévia ao vivo: redesenha ~60 vezes por segundo só enquanto o editor está à vista.
+        if animating != self.timer {
+            self.timer = animating;
+            unsafe {
+                if animating {
+                    SetTimer(Some(self.hwnd), PREVIEW_TIMER, 16, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
+                }
+            }
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -726,6 +1105,7 @@ impl Win {
         };
         match act {
             Act::Slider(o, ..) => Some((act, value(o) + dir * step(o))),
+            Act::AnimPoint(i, ..) => Some((act, curve_of(&animprof::get())[i] - dir * 0.05)),
             Act::Page(p) => {
                 let p = (p as i32 + dir as i32).clamp(0, PAGES.len() as i32 - 1) as usize;
                 self.focus = Some(p);
@@ -780,6 +1160,216 @@ fn preview(
             fill(pm, r, 6.0 * s, pal.control);
             text(&tr(m.module.short()), Font::Small, r, DWRITE_TEXT_ALIGNMENT_CENTER, pal.ink);
             cx += cw + gap;
+        }
+    }
+}
+
+/// Altura (y) do mouse em `lp`.
+fn mouse_y(lp: LPARAM) -> f32 {
+    ((lp.0 >> 16) & 0xffff) as i16 as f32
+}
+
+/// Mistura duas cores RGBA.
+fn mix_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+
+/// Momento da prévia ao vivo no relógio `clock` (s): progresso da forma (0 = janela, 1 = no
+/// ícone) e, se está animando, (abrindo?, t 0..1). Ciclo: janela, minimiza, espera, abre.
+fn preview_state(p: &Profile, clock: f32) -> (f32, Option<(bool, f32)>) {
+    const HOLD_OPEN: f32 = 0.7;
+    const HOLD_MIN: f32 = 0.5;
+    let (dm, dopen) = (p.min_ms / 1000.0, p.open_ms / 1000.0);
+    let mut e = clock % (HOLD_OPEN + dm + HOLD_MIN + dopen);
+    if e < HOLD_OPEN {
+        return (0.0, None);
+    }
+    e -= HOLD_OPEN;
+    if e < dm {
+        let t = e / dm;
+        return (animprof::progress(p, false, t), Some((false, t)));
+    }
+    e -= dm;
+    if e < HOLD_MIN {
+        return (1.0, None);
+    }
+    let t = ((e - HOLD_MIN) / dopen).min(1.0);
+    (animprof::progress(p, true, t), Some((true, t)))
+}
+
+/// Editor da animação Bloco em `r`: abas Abrir/Minimizar, restaurar, gráfico da curva de
+/// velocidade (pontos arrastáveis) e a prévia ao vivo.
+#[allow(clippy::too_many_arguments)]
+fn editor(
+    pm: &mut PixmapMut,
+    text: &mut impl FnMut(&str, Font, [f32; 4], DWRITE_TEXT_ALIGNMENT, [f32; 4]),
+    pal: &Palette,
+    [x, y, w, h]: [f32; 4],
+    s: f32,
+    zones: &mut Vec<Zone>,
+    hot: Option<Act>,
+    drag: Option<usize>,
+    clock: f32,
+) {
+    let tf = Transform::identity();
+    let fill = |pm: &mut PixmapMut, [x, y, w, h]: [f32; 4], r: f32, c: [u8; 4]| {
+        if let Some(p) = rounded_rect(x, y, w, h, r) {
+            pm.fill_path(&p, &paint(c), tiny_skia::FillRule::Winding, tf, None);
+        }
+    };
+    let (lead, trail, center) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER);
+    let prof = animprof::get();
+    let min = edit_min();
+
+    // Abas: Abrir | Minimizar; à direita, restaurar o padrão.
+    let (sw, sh) = (104.0 * s, 30.0 * s);
+    fill(pm, [x, y, 2.0 * sw, sh], 8.0 * s, pal.control);
+    for (i, (label, tab)) in [("Abrir", false), ("Minimizar", true)].into_iter().enumerate() {
+        let r = [x + i as f32 * sw, y, sw, sh];
+        let selected = tab == min;
+        if selected {
+            fill(pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+        } else {
+            zones.push(Zone { r, radius: 8.0 * s, act: Act::AnimTab(tab) });
+        }
+        text(&tr(label), Font::Body, r, center, if selected { WHITE } else { pal.ink });
+    }
+    let reset = [x + w - 150.0 * s, y, 150.0 * s, sh];
+    zones.push(Zone { r: reset, radius: 8.0 * s, act: Act::AnimReset });
+    text(&tr("Restaurar padrão"), Font::Body, [reset[0], y, reset[2] - 10.0 * s, sh], trail, rgba(pal.accent));
+
+    let gy = y + 40.0 * s;
+    let gh = h - 40.0 * s;
+    let gw = (w * 0.56).round();
+    let (k, moving) = preview_state(&prof, clock);
+
+    // Gráfico: velocidade (vertical) ao longo do tempo (horizontal).
+    fill(pm, [x, gy, gw, gh], CARD_RADIUS * s, pal.card);
+    let (l, r) = (x + 18.0 * s, x + gw - 18.0 * s);
+    let (top, bot) = (gy + 28.0 * s, gy + gh - 24.0 * s);
+    for lv in [0.0, 0.5, 1.0] {
+        let ly = bot - lv * (bot - top);
+        if let Some(line) = Rect::from_xywh(l, ly.round(), r - l, 1.0) {
+            pm.fill_rect(line, &paint(pal.line), tf, None);
+        }
+    }
+    text(&tr("Velocidade"), Font::Small, [x + 14.0 * s, gy + 4.0 * s, gw - 28.0 * s, 20.0 * s], lead, pal.dim);
+    text(&tr("Tempo →"), Font::Small, [x + 14.0 * s, bot + 3.0 * s, gw - 28.0 * s, 18.0 * s], trail, pal.dim);
+    let pts = curve_of(&prof);
+    // Mola ligada: o gráfico mostra a velocidade dela (os pontos não valem e somem).
+    let spring = animprof::spring_on(&prof);
+    let peak = if spring { (0..=64).map(|i| animprof::spring_speed(&prof, i as f32 / 64.0)).fold(0.01f32, f32::max) } else { 1.0 };
+    let speed = |t: f32| if spring { (animprof::spring_speed(&prof, t) / peak).clamp(0.0, 1.0) } else { animprof::speed_at(&pts, t) };
+    let at = |t: f32| (l + t * (r - l), bot - speed(t) * (bot - top));
+    const N: usize = 72;
+    let mut area = PathBuilder::new();
+    let mut line = PathBuilder::new();
+    area.move_to(l, bot);
+    for i in 0..=N {
+        let (px, py) = at(i as f32 / N as f32);
+        area.line_to(px, py);
+        if i == 0 { line.move_to(px, py) } else { line.line_to(px, py) }
+    }
+    area.line_to(r, bot);
+    area.close();
+    let accent = pal.accent;
+    if let Some(p) = area.finish() {
+        pm.fill_path(&p, &paint([accent[0], accent[1], accent[2], 46]), tiny_skia::FillRule::Winding, tf, None);
+    }
+    if let Some(p) = line.finish() {
+        let st = Stroke { width: 2.5 * s, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(accent), &st, tf, None);
+    }
+    // Onde a prévia está agora (quando ela mostra a aba escolhida).
+    if let Some((opening, t)) = moving
+        && opening != min
+    {
+        let (mx, my) = at(t);
+        if let Some(bar) = Rect::from_xywh(mx - 0.75 * s, top, 1.5 * s, bot - top) {
+            pm.fill_rect(bar, &paint([accent[0], accent[1], accent[2], 90]), tf, None);
+        }
+        if let Some(c) = PathBuilder::from_circle(mx, my, 3.5 * s) {
+            pm.fill_path(&c, &paint(accent), tiny_skia::FillRule::Winding, tf, None);
+        }
+    }
+    // Pontos: cada um é arrastável na sua faixa do gráfico (para cima = mais rápido).
+    let col = (r - l) / (animprof::POINTS - 1) as f32;
+    for (i, &v) in pts.iter().enumerate() {
+        if spring {
+            break;
+        }
+        let (px, py) = (l + i as f32 * col, bot - v * (bot - top));
+        let act = Act::AnimPoint(i, top, bot);
+        let zl = (px - col / 2.0).max(x);
+        let zr = (px + col / 2.0).min(x + gw);
+        zones.push(Zone { r: [zl, gy, zr - zl, gh], radius: 0.0, act });
+        let big = drag == Some(i) || (drag.is_none() && hot == Some(act));
+        let rad = if big { 8.0 } else { 6.0 } * s;
+        if let Some(c) = PathBuilder::from_circle(px, py, rad) {
+            pm.fill_path(&c, &paint(accent), tiny_skia::FillRule::Winding, tf, None);
+        }
+        if let Some(c) = PathBuilder::from_circle(px, py, rad - 2.5 * s) {
+            pm.fill_path(&c, &paint([255, 255, 255, 255]), tiny_skia::FillRule::Winding, tf, None);
+        }
+    }
+
+    // Prévia ao vivo: janela de mentira que vira bloco no ícone do dock e volta.
+    let (vx, vw) = (x + gw + 12.0 * s, w - gw - 12.0 * s);
+    fill(pm, [vx, gy, vw, gh], CARD_RADIUS * s, pal.card);
+    let light = crate::light_theme();
+    let dock = [vx + vw * 0.22, gy + gh - 34.0 * s, vw * 0.56, 26.0 * s];
+    fill(pm, dock, 9.0 * s, pal.control);
+    let isz = 18.0 * s;
+    let iy = dock[1] + (dock[3] - isz) / 2.0;
+    let icon_x = dock[0] + dock[2] / 2.0 - isz / 2.0;
+    for (dx, c) in [(-26.0, pal.strong), (0.0, accent), (26.0, pal.strong)] {
+        fill(pm, [icon_x + dx * s, iy, isz, isz], 5.0 * s, c);
+    }
+    let win = [vx + vw * 0.1, gy + 12.0 * s, vx + vw * 0.9, gy + gh * 0.66];
+    let icon = [icon_x, iy, icon_x + isz, iy + isz];
+    let radius = 8.0 * s;
+    // Desfoque de movimento: muitas amostras fraquinhas um pouco antes no tempo (rastro liso).
+    let samples: Vec<f32> = match moving {
+        Some((opening, t)) if prof.blur > 0.01 => {
+            let dur = if opening { prof.open_ms } else { prof.min_ms } / 1000.0;
+            let shutter = 1.8 * prof.blur / 60.0 / dur;
+            let shape_px = |kk: f32| animprof::shape(&prof, win, icon, radius, kk).0;
+            let (a, b) = (shape_px(k), shape_px(animprof::progress(&prof, opening, t - shutter)));
+            let moved = (0..4).fold(0.0f32, |m, i| m.max((a[i] - b[i]).abs()));
+            let n = (moved.ceil() as usize).clamp(1, 32);
+            (0..n).map(|i| animprof::progress(&prof, opening, t - shutter * i as f32 / n.max(2) as f32)).collect()
+        }
+        _ => vec![k],
+    };
+    let n = samples.len() as f32;
+    let (body, bar) = if light { ([252, 252, 253, 255], [228, 228, 234, 255]) } else { ([70, 70, 78, 255], [52, 52, 58, 255]) };
+    for kk in samples {
+        let ([l, t, r, b], rad, kb, alpha) = animprof::shape(&prof, win, icon, radius, kk);
+        // Cada amostra com opacidade tal que as `n` juntas somem a opacidade da forma.
+        let a = 1.0 - (1.0 - alpha.clamp(0.0, 1.0)).powf(1.0 / n);
+        let with_a = |c: [u8; 4]| [c[0], c[1], c[2], (c[3] as f32 * a).round() as u8];
+        let (ww, hh) = (r - l, b - t);
+        fill(pm, [l, t, ww, hh], rad, with_a(mix_rgba(body, accent, kb)));
+        // Barra de título com os três botões, sumindo conforme vira bloco.
+        let fade = 1.0 - kb;
+        if fade > 0.02 && hh > 8.0 * s {
+            let th = (hh * 0.16).min(16.0 * s);
+            let bar_c = mix_rgba(body, bar, fade);
+            if let Some(p) = rounded_rect(l, t, ww, th + rad, rad) {
+                pm.fill_path(&p, &paint(with_a(mix_rgba(mix_rgba(body, accent, kb), bar_c, fade))), tiny_skia::FillRule::Winding, tf, None);
+            }
+            fill(pm, [l, t + th, ww, rad.min(hh - th)], 0.0, with_a(mix_rgba(body, accent, kb)));
+            let dot = (th * 0.38).min(4.0 * s);
+            for (j, c) in [[255u8, 95, 87, 255], [255, 189, 46, 255], [40, 201, 64, 255]].into_iter().enumerate() {
+                let cxp = l + th * 0.6 + j as f32 * dot * 2.8;
+                if cxp + dot < r
+                    && let Some(cp) = PathBuilder::from_circle(cxp, t + th / 2.0, dot)
+                {
+                    let c = [c[0], c[1], c[2], (255.0 * a * fade).round() as u8];
+                    pm.fill_path(&cp, &paint(c), tiny_skia::FillRule::Winding, tf, None);
+                }
+            }
         }
     }
 }
@@ -862,6 +1452,11 @@ pub fn open() {
             drag: None,
             focus: None,
             tracking: false,
+            curve: None,
+            born: Instant::now(),
+            timer: false,
+            scroll: 0.0,
+            max_scroll: 0.0,
         };
         win.redraw();
         WIN.with(|w| *w.borrow_mut() = Some(win));
@@ -886,7 +1481,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_MOUSEWHEEL => {
+                let steps = ((wp.0 >> 16) as u16 as i16) as f32 / WHEEL_DELTA as f32;
+                with_win(|w| {
+                    let next = (w.scroll - steps * 60.0 * w.scale).clamp(0.0, w.max_scroll);
+                    if next != w.scroll {
+                        w.scroll = next;
+                        w.redraw();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == PREVIEW_TIMER => {
+                with_win(|w| w.redraw());
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
+                if let Some((i, top, bot)) = with_win(|w| w.curve).flatten() {
+                    set_point(i, (bot - mouse_y(lp)) / (bot - top).max(1.0), false);
+                    with_win(|w| w.redraw());
+                    return LRESULT(0);
+                }
                 let (x, slide_to) = (lp, with_win(|w| w.drag_value(w.hit(lp).0)).flatten());
                 if let Some((o, v)) = slide_to {
                     slide(o, v, false);
@@ -929,6 +1544,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             w.drag = Some((o, l, r));
                             w.drag_value(x)
                         }
+                        Some((_, Act::AnimPoint(i, top, bot))) => {
+                            w.curve = Some((i, top, bot));
+                            set_point(i, (bot - mouse_y(lp)) / (bot - top).max(1.0), false);
+                            None
+                        }
                         Some((i, _)) => {
                             w.pressed = Some(i);
                             None
@@ -946,6 +1566,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
                 let done = with_win(|w| {
+                    if w.curve.take().is_some() {
+                        animprof::set(animprof::get(), true);
+                        return None;
+                    }
                     if let Some((o, _, _)) = w.drag.take() {
                         return Some((Act::Slider(o, 0.0, 0.0), true));
                     }
@@ -966,6 +1590,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let act = match with_win(|w| w.key(wp.0 as u16)).flatten() {
                     Some((Act::Slider(o, ..), v)) => {
                         slide(o, v, true);
+                        None
+                    }
+                    Some((Act::AnimPoint(i, ..), v)) => {
+                        set_point(i, v, true);
                         None
                     }
                     Some((act, _)) => {
@@ -1007,6 +1635,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), PREVIEW_TIMER);
                 HWND_OPEN.store(0, Ordering::Relaxed);
                 let old = WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
                 drop(old);
@@ -1015,4 +1644,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// Painel pequeno, no cursor, para dar nome ao ajuste atual e guardar como predefinição.
+fn preset_name_panel(glass: bool) {
+    use crate::panel::{Event, PanelContent, Widget};
+    const FIELD: u32 = 1;
+    const SAVE: u32 = 2;
+    struct Name(String, bool);
+    impl Name {
+        fn save(&self) {
+            if self.0.trim().is_empty() {
+                return;
+            }
+            if self.1 {
+                glassprof::save_preset(&self.0, glassprof::get());
+            } else {
+                animprof::save_preset(&self.0, animprof::get());
+            }
+            crate::panel::close();
+            refresh();
+        }
+    }
+    impl PanelContent for Name {
+        fn width(&self) -> f32 {
+            280.0
+        }
+        fn build(&mut self) -> Vec<Widget> {
+            vec![
+                Widget::Heading { text: "Nome da predefinição".into(), buttons: Vec::new() },
+                Widget::Field { id: FIELD, placeholder: "Ex.: Mola suave".into(), password: false },
+                Widget::Button { id: SAVE, text: "Salvar".into(), primary: true },
+            ]
+        }
+        fn event(&mut self, ev: Event) -> bool {
+            match ev {
+                Event::Text(FIELD, t) => self.0 = t.to_string(),
+                Event::Submit(FIELD, t) => {
+                    self.0 = t.to_string();
+                    self.save();
+                }
+                Event::Click(SAVE) => self.save(),
+                _ => {}
+            }
+            false
+        }
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let item = RECT { left: pt.x - 10, top: pt.y - 10, right: pt.x + 10, bottom: pt.y + 10 };
+    crate::panel::toggle("preset_name", item, || Box::new(Name(String::new(), glass)));
 }

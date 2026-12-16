@@ -673,7 +673,7 @@ fn parent_pids() -> HashMap<u32, u32> {
     map
 }
 
-fn process_path(pid: u32) -> String {
+pub(crate) fn process_path(pid: u32) -> String {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
@@ -836,6 +836,7 @@ pub fn focus_window(hwnd: HWND) {
         // WhatsApp) com a interface presa no tamanho de janela minimizada (tela branca), e
         // com app rodando como administrador o UIPI nega o ShowWindow.
         if IsIconic(hwnd).as_bool() {
+            crate::minimize::prepare_restore(hwnd);
             SwitchToThisWindow(hwnd, true);
             return;
         }
@@ -1191,7 +1192,7 @@ pub fn shell_menu(hwnd: HWND, source: &str, pt: POINT, flags: TRACK_POPUP_MENU_F
         if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, CMF_NORMAL).is_ok() {
             SHELL_MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
             let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, None, hwnd, None).0 as u32;
+            let cmd = TrackPopupMenu(menu, flags | crate::minimize::menu_flags(), pt.x, pt.y, None, hwnd, None).0 as u32;
             SHELL_MENU.with(|m| *m.borrow_mut() = None);
             if cmd >= FIRST {
                 let info = CMINVOKECOMMANDINFO {

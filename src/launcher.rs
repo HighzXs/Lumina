@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
@@ -39,7 +39,16 @@ const RUN_AS_ADMIN: u32 = 2;
 /// Ids das linhas: ROW + posição entre todos os resultados.
 const ROW: u32 = 100;
 /// Linhas visíveis da lista sem busca; o resto rola com as setas ou a roda do mouse.
-const VISIBLE: usize = 8;
+const VISIBLE: usize = 11;
+/// Altura fixa do lançador (px antes da escala): busca + título + VISIBLE linhas + folga,
+/// para não mudar de tamanho ao digitar (como o Iniciar).
+const HEIGHT: f32 = SEARCH_H + LABEL_H + VISIBLE as f32 * ROW_H + TAIL_H;
+/// Alturas dos controles do painel (iguais às de `panel::widget_height`).
+const SEARCH_H: f32 = 56.0;
+const LABEL_H: f32 = 32.0;
+const ROW_H: f32 = 44.0;
+const ROW_BIG_H: f32 = 56.0;
+const TAIL_H: f32 = 10.0;
 /// Apps com ícone já carregado na pré-carga (a primeira tela).
 const FIRST_ICONS: usize = VISIBLE;
 /// Máximo de linhas por grupo.
@@ -330,27 +339,37 @@ struct Launcher {
     sel: usize,
     /// Sem busca: primeira linha visível da lista de apps.
     top: usize,
+    /// Efeito Bloco: sai do topo do dock (um ícone no meio dele) e volta para lá.
+    origin: RECT,
 }
 
 /// Abre (ou fecha, se já aberto) o lançador, centrado no monitor do cursor.
 pub fn toggle() {
     let mut pt = POINT::default();
-    let work = unsafe {
+    let (work, mon, dpi) = unsafe {
         let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-        mi.rcWork
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (mi.rcWork, mi.rcMonitor, dx)
     };
-    // O painel abre sob um "item": aqui, uma faixa a 1/5 da altura, com o painel centrado.
-    let y = work.top + (work.bottom - work.top) / 5;
+    // Como o Iniciar do Windows: centrado, logo acima do dock (o painel abre acima do "item").
+    let s = dpi as f32 / 96.0;
+    let dock = crate::config::dock_margin() + crate::config::icon_size() + 2.0 * crate::config::dock_padding();
+    let y = work.bottom.min(mon.bottom - (dock * s).round() as i32) - (8.0 * s).round() as i32;
     let item = RECT { left: work.left, top: y, right: work.right, bottom: y };
-    panel::toggle("launcher", item, || {
+    let icon = (crate::config::icon_size() * s).round() as i32;
+    let (cx, dock_top) = ((work.left + work.right) / 2, y + (8.0 * s).round() as i32);
+    let origin = RECT { left: cx - icon / 2, top: dock_top, right: cx + icon / 2, bottom: dock_top + icon };
+    panel::toggle("launcher", item, move || {
         let cached = APPS.lock().ok().and_then(|a| a.clone());
         let all = cached.unwrap_or_else(|| Arc::new(installed()));
         let docs = DOCS.lock().ok().and_then(|d| d.clone()).unwrap_or_default();
         // Atualiza em segundo plano para a próxima vez (app instalado, documento novo).
         preload();
-        let mut l = Launcher { all, docs, query: String::new(), best: None, best_label: "", groups: Vec::new(), sel: 0, top: 0 };
+        let mut l = Launcher { all, docs, query: String::new(), best: None, best_label: "", groups: Vec::new(), sel: 0, top: 0, origin };
         l.filter("");
         Box::new(l)
     });
@@ -427,7 +446,7 @@ fn useful(key: &str, id: &str) -> bool {
     if [r"\python.exe", r"\node.exe"].iter().any(|e| lid.ends_with(e)) {
         return false;
     }
-    if NOISE.iter().any(|n| key.contains(n)) || ADMIN.contains(&key) {
+    if (!lid.ends_with(r"\cmd.exe") && NOISE.iter().any(|n| key.contains(n))) || ADMIN.contains(&key) {
         return false;
     }
     // Utilitários das pastas do Windows (msconfig, regedit, serviços, lupa...).
@@ -467,6 +486,42 @@ fn tier(key: &str, q: &str, words: &[&str]) -> Option<u8> {
     })
 }
 
+/// Nome "de comando" do app, para "cmd" achar o Prompt de Comando em qualquer idioma: o do
+/// executável quando o id é um caminho; nos apps da Store e atalhos gerados, por tabela.
+fn alias(id: &str, key: &str) -> Option<String> {
+    const STORE: [(&str, &str); 7] = [
+        ("microsoft.windowsnotepad_", "notepad"),
+        ("microsoft.windowscalculator_", "calc"),
+        ("microsoft.paint_", "mspaint"),
+        ("microsoft.windowsterminal_", "wt"),
+        ("microsoft.windows.explorer", "explorer"),
+        ("microsoft.windows.controlpanel", "control"),
+        ("windows.immersivecontrolpanel_", "settings"),
+    ];
+    let id = id.to_lowercase();
+    if let Some((_, a)) = STORE.iter().find(|(p, _)| id.starts_with(p)) {
+        return Some(a.to_string());
+    }
+    if key == "gerenciador de tarefas" || key == "task manager" {
+        return Some("taskmgr".into());
+    }
+    let file = id.rsplit_once('\\')?.1;
+    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".msc"))?;
+    Some(fold(stem))
+}
+
+/// O melhor nível entre o nome e o comando (exato: 0; começo: 1).
+fn tier_app(key: &str, id: &str, q: &str, words: &[&str]) -> Option<u8> {
+    let cmd = alias(id, key).filter(|_| words.len() == 1).and_then(|a| {
+        if a == q {
+            Some(0)
+        } else {
+            (q.len() > 1 && a.starts_with(q)).then_some(1)
+        }
+    });
+    [tier(key, q, words), cmd].into_iter().flatten().min()
+}
+
 /// Nível pelo nome ou, sem ele, pelas palavras-chave (todas as palavras da busca começam uma).
 fn tier_with(name: &str, keywords: &str, q: &str, words: &[&str]) -> Option<u8> {
     tier(&fold(name), q, words)
@@ -503,7 +558,7 @@ impl Launcher {
             .iter()
             .enumerate()
             .filter_map(|(i, e)| {
-                let t = tier(&e.key, &q, &words)?;
+                let t = tier_app(&e.key, &e.id, &q, &words)?;
                 Some(hit(Target::App(i), e.name.clone(), t, launches(&app_key(e)), u8::from(!e.useful)))
             })
             .collect();
@@ -568,6 +623,28 @@ impl Launcher {
             list.truncate(max);
         }
         groups[3].1.push(hit(Target::Find, format!("{}: {}", tr("Buscar nos arquivos"), query.trim()), 9, 0, 0));
+        // Cabe na altura fixa: corta linhas dos grupos de baixo, guardando sempre o "Buscar nos
+        // arquivos" (último grupo, última linha).
+        let mut room = HEIGHT - SEARCH_H - TAIL_H - if self.best.is_some() { LABEL_H + ROW_BIG_H } else { 0.0 };
+        let reserve = LABEL_H + ROW_H;
+        for (g, (_, list)) in groups.iter_mut().enumerate() {
+            let last = g == 3;
+            let avail = room - if last { 0.0 } else { reserve };
+            let fit = if avail >= LABEL_H + ROW_H { ((avail - LABEL_H) / ROW_H) as usize } else { 0 };
+            if last {
+                let fit = fit.max(1);
+                if list.len() > fit {
+                    let find = list.pop();
+                    list.truncate(fit - 1);
+                    list.extend(find);
+                }
+            } else {
+                list.truncate(fit);
+            }
+            if !list.is_empty() {
+                room -= LABEL_H + ROW_H * list.len() as f32;
+            }
+        }
         self.groups = groups.into_iter().filter(|(_, l)| !l.is_empty()).collect();
     }
 
@@ -700,6 +777,9 @@ impl PanelContent for Launcher {
     fn width(&self) -> f32 {
         680.0
     }
+    fn origin(&self) -> Option<RECT> {
+        Some(self.origin)
+    }
     fn centered(&self) -> bool {
         true
     }
@@ -707,6 +787,18 @@ impl PanelContent for Launcher {
         false
     }
     fn liquid(&self) -> bool {
+        true
+    }
+    fn rise(&self) -> bool {
+        true
+    }
+    fn fixed_height(&self) -> Option<f32> {
+        Some(HEIGHT)
+    }
+    fn wheel_scrolls(&self) -> bool {
+        true
+    }
+    fn above(&self) -> bool {
         true
     }
     fn notify(&mut self, msg: u32, _wparam: usize) -> bool {
@@ -729,7 +821,8 @@ impl PanelContent for Launcher {
             out.push(Widget::List {
                 items,
                 rows: VISIBLE.min(n),
-                selected: (n > 0).then(|| self.sel - self.top),
+                // A roda pode deixar a seleção fora da parte visível: aí nada fica marcado.
+                selected: (self.sel >= self.top && self.sel < end).then(|| self.sel - self.top),
                 scroll,
                 big: false,
             });
@@ -788,6 +881,20 @@ impl PanelContent for Launcher {
                 } else if self.sel >= self.top + VISIBLE {
                     self.top = self.sel + 1 - VISIBLE;
                 }
+                true
+            }
+            Event::Scroll(lines) => {
+                // Rola a lista de apps sem mexer na seleção (a busca já cabe na tela).
+                if !self.query.trim().is_empty() {
+                    return false;
+                }
+                let n = self.rows().count();
+                let max_top = n.saturating_sub(VISIBLE);
+                let top = (self.top as i64 + lines as i64).clamp(0, max_top as i64) as usize;
+                if top == self.top {
+                    return false;
+                }
+                self.top = top;
                 true
             }
             _ => false,
@@ -999,5 +1106,19 @@ mod calc {
             assert_eq!(shown("1 kg lb").as_deref(), Some("= 2.2046 lb"));
             assert_eq!(shown("10 km em kg"), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_antes_do_git() {
+        let sys = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe";
+        let git = "Microsoft.AutoGenerated.{29591C0F-7C09-B655-C0EB-8544FCA7D1DE}";
+        assert_eq!(tier_app("prompt de comando", sys, "cmd", &["cmd"]), Some(0));
+        assert_eq!(tier_app("git cmd", git, "cmd", &["cmd"]), Some(1));
+        assert_eq!(tier_app("bloco de notas", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "notepad", &["notepad"]), Some(0));
     }
 }

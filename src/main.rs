@@ -12,13 +12,16 @@ mod brightness;
 mod calendar;
 mod usage;
 mod glass;
+mod glassprof;
 mod guard;
 mod i18n;
 mod keyboard;
 mod launcher;
 mod log;
 mod media;
+mod animprof;
 mod minimize;
+mod music;
 mod panel;
 mod perf;
 mod power;
@@ -82,9 +85,12 @@ const TIMER_MONITORS: usize = 5;
 /// Quanto tempo o dock continua visível depois que o motivo para ficar visível acabou.
 const HIDE_DELAY: Duration = Duration::from_millis(500);
 /// Tempo de subida e descida do dock ao aparecer/sumir (segundos).
-const SLIDE_TIME: f32 = 0.18;
+/// Mola do esconder/mostrar: tempo de uma oscilação (s) e amortecimento (1 = sem passar).
+const SLIDE_RESPONSE: f32 = 0.30;
+const SLIDE_DAMPING: f32 = 0.9;
 /// Tempo de entrada/saída do zoom (segundos).
-const HOVER_TIME: f32 = 0.14;
+/// Mola do zoom dos ícones: tempo de uma oscilação (s), sem passar do alvo.
+const HOVER_RESPONSE: f32 = 0.22;
 const MENU_QUIT: usize = 1;
 const MENU_PIN: usize = 2;
 const MENU_CLOSE: usize = 3;
@@ -105,6 +111,10 @@ pub const WM_LAUNCHER: u32 = WM_APP + 50;
 const WM_TRASH: u32 = WM_APP + 51;
 /// Avisos do sistema de AppBars para o dock no modo barra de tarefas.
 const WM_DOCK_APPBAR: u32 = WM_APP + 53;
+/// Lançador abriu (wParam 1) ou fechou (0): o dock sobe um pouco com mola, ou desce.
+pub const WM_DOCK_LIFT: u32 = WM_APP + 55;
+/// Quanto o dock sobe com o lançador aberto (px antes da escala).
+const LIFT_PX: f32 = 10.0;
 
 thread_local! {
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
@@ -139,18 +149,18 @@ struct Dock {
     /// Alvo real do cursor; a posição usada no zoom acompanha este alvo com suavização.
     mx_target: f32,
     mouse_step: Instant,
-    /// Intensidade do zoom (0..1), animada de `hover_from` até `target`.
+    /// Intensidade do zoom (0..1), levada por mola até `target` (velocidade `hover_v`).
     hover: f32,
     target: f32,
-    hover_from: f32,
-    hover_start: Instant,
+    hover_v: f32,
+    /// Último passo das molas do zoom e do esconder.
+    spring_step: Instant,
     animating: bool,
     tracking: bool,
     /// 0 = visível, 1 = escondido abaixo da tela.
     slide: f32,
     slide_target: f32,
-    slide_from: f32,
-    slide_start: Instant,
+    slide_v: f32,
     /// Janelas do dock mostradas (escondidas de vez quando slide chega a 1).
     shown: bool,
     /// Última vez que havia motivo para o dock ficar visível.
@@ -170,6 +180,12 @@ struct Dock {
     tip: bool,
     /// Registrado como AppBar na borda de baixo (modo barra de tarefas sem ocultar).
     appbar: bool,
+    /// Subida com o lançador aberto (px, negativo = para cima): posição, velocidade, alvo e
+    /// o último passo da mola.
+    lift: f32,
+    lift_v: f32,
+    lift_target: f32,
+    lift_step: Instant,
 }
 
 impl Dock {
@@ -209,14 +225,13 @@ impl Dock {
                 mouse_step: Instant::now(),
                 hover: 0.0,
                 target: 0.0,
-                hover_from: 0.0,
-                hover_start: Instant::now(),
+                hover_v: 0.0,
+                spring_step: Instant::now(),
                 animating: false,
                 tracking: false,
                 slide: 0.0,
                 slide_target: 0.0,
-                slide_from: 0.0,
-                slide_start: Instant::now(),
+                slide_v: 0.0,
                 shown: true,
                 last_inside: None,
                 cover: None,
@@ -226,6 +241,10 @@ impl Dock {
                 ticks: 0,
                 drag: drag::Drag::default(),
                 tip: false,
+                lift: 0.0,
+                lift_v: 0.0,
+                lift_target: 0.0,
+                lift_step: Instant::now(),
                 appbar: false,
             }
         }
@@ -411,7 +430,19 @@ impl Dock {
 
     /// Deslocamento vertical atual da animação de esconder.
     fn offset(&self) -> i32 {
-        (self.slide * self.pixmap.height() as f32).round() as i32
+        (self.slide * self.pixmap.height() as f32 + self.lift).round() as i32
+    }
+
+    /// Lançador aberto: sobe LIFT_PX com mola; fechado: volta.
+    fn set_lift(&mut self, on: bool) {
+        let target = if on { -LIFT_PX * self.scale } else { 0.0 };
+        if target != self.lift_target {
+            self.lift_target = target;
+            self.lift_step = Instant::now();
+            self.start_anim();
+            // Escondido: sobe já, junto com o lançador (sem esperar o próximo tique).
+            self.edge_tick();
+        }
     }
 
     fn redraw(&mut self) {
@@ -508,10 +539,18 @@ impl Dock {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
         }
+        if let Some(fx) = &self.glass_fx {
+            fx.placed();
+        }
     }
 
     /// Liga o laço de animação (sincronizado com a tela em `main`).
     fn start_anim(&mut self) {
+        // Parado até agora: as molas contam o tempo a partir daqui (sem salto no 1º passo).
+        if !self.animating {
+            self.spring_step = Instant::now();
+            self.lift_step = Instant::now();
+        }
         self.animating = true;
     }
 
@@ -526,19 +565,27 @@ impl Dock {
         self.mx += (self.mx_target - self.mx) * follow;
         let mouse_settling = (self.mx_target - self.mx).abs() > 0.25;
 
-        // Entrada/saída do zoom: duração fixa, recomeça do ponto atual se o alvo mudar no meio.
-        let th = ((now - self.hover_start).as_secs_f32() / HOVER_TIME).min(1.0);
-        self.hover = self.hover_from + (self.target - self.hover_from) * ease_out_quad(th);
+        // Zoom e subir/descer: molas (como no macOS), que mudam de alvo no meio sem tranco
+        // (a velocidade continua).
+        let sdt = now.saturating_duration_since(self.spring_step).as_secs_f32().min(0.05);
+        self.spring_step = now;
+        let zooming = spring(&mut self.hover, &mut self.hover_v, self.target, sdt, HOVER_RESPONSE, 1.0);
+        let sliding = spring(&mut self.slide, &mut self.slide_v, self.slide_target, sdt, SLIDE_RESPONSE, SLIDE_DAMPING);
 
-        // Subir/descer: curva com duração fixa; recomeça do ponto atual se o alvo mudar no meio.
-        let ease: fn(f32) -> f32 =
-            if self.slide_target < self.slide_from { ease_out_cubic } else { ease_in_out_cubic };
-        let t = ((now - self.slide_start).as_secs_f32() / SLIDE_TIME).min(1.0);
-        self.slide = self.slide_from + (self.slide_target - self.slide_from) * ease(t);
+        // Mola da subida com o lançador: um pouco de sobra no fim, como as do macOS (em px:
+        // tolerância própria).
+        let ldt = now.saturating_duration_since(self.lift_step).as_secs_f32().min(0.05);
+        self.lift_step = now;
+        let (mut lift, mut lv) = (self.lift / 100.0, self.lift_v / 100.0);
+        let lifting = spring(&mut lift, &mut lv, self.lift_target / 100.0, ldt, 0.31, 0.55);
+        (self.lift, self.lift_v) = (lift * 100.0, lv * 100.0);
 
-        let settling = self.drag_step() || mouse_settling;
-        if th >= 1.0 && t >= 1.0 && !attention::bouncing() && !settling {
+        let settling = self.drag_step() || mouse_settling || lifting;
+        if !zooming && !sliding && !attention::bouncing() && !settling {
             self.animating = false;
+            if let Some(fx) = &self.glass_fx {
+                fx.settled();
+            }
         }
         self.apply_shown();
         self.redraw();
@@ -550,8 +597,6 @@ impl Dock {
     /// Muda o alvo do zoom (0 ou 1) e começa a animação a partir do valor atual.
     fn set_hover(&mut self, target: f32) {
         if target != self.target {
-            self.hover_from = self.hover;
-            self.hover_start = Instant::now();
             self.target = target;
             self.start_anim();
         }
@@ -637,15 +682,19 @@ impl Dock {
             || minimize::busy()
             || panel::is_open("downloads")
             || preview::is_open()
+            // Lançador aberto (tecla Windows): o dock aparece e fica, mesmo escondido.
+            || self.lift_target != 0.0
         {
             self.last_inside = Some(now);
+        }
+        // Zoom ligado, mas o cursor já saiu do dock (o WM_MOUSELEAVE pode ter sido ignorado).
+        if self.target == 1.0 && !self.tracking && !self.drag.busy() && !self.mouse_over() {
+            self.set_hover(0.0);
         }
         // Aparecer é imediato; esconder espera a carência.
         let near = self.last_inside.is_some_and(|t| now - t < HIDE_DELAY);
         let target = if near { 0.0 } else { 1.0 };
         if target != self.slide_target {
-            self.slide_from = self.slide;
-            self.slide_start = now;
             self.slide_target = target;
             if target == 1.0 {
                 self.set_hover(0.0);
@@ -747,16 +796,25 @@ impl Drop for Dock {
     }
 }
 
-fn ease_out_quad(t: f32) -> f32 {
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
-}
-
-fn ease_in_out_cubic(t: f32) -> f32 {
-    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+/// Mola estilo Apple: leva `x` até `to` com velocidade `v`, `response` s por oscilação e
+/// amortecimento `zeta`, por `dt` s (em passos curtos, estável com quadros atrasados).
+/// `true` = ainda andando; parado, encosta exatamente no alvo.
+fn spring(x: &mut f32, v: &mut f32, to: f32, dt: f32, response: f32, zeta: f32) -> bool {
+    let w = std::f32::consts::TAU / response;
+    let mut left = dt;
+    while left > 0.0 {
+        let h = left.min(0.004);
+        left -= h;
+        let a = -w * w * (*x - to) - 2.0 * zeta * w * *v;
+        *v += a * h;
+        *x += *v * h;
+    }
+    if (*x - to).abs() < 0.0015 && v.abs() < 0.02 {
+        *x = to;
+        *v = 0.0;
+        return false;
+    }
+    true
 }
 
 /// Estado da busca de janelas que encostam no dock (passado ao `EnumWindows`).
@@ -1373,7 +1431,7 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
         MENU_OPEN.store(true, Ordering::Relaxed);
         let cmd = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align | minimize::menu_flags(),
             pt.x,
             pt.y,
             None,
@@ -1461,6 +1519,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 launcher::toggle();
                 LRESULT(0)
             }
+            WM_DOCK_LIFT => {
+                with_docks(|dock| dock.set_lift(wp.0 != 0));
+                LRESULT(0)
+            }
             update::WM_UPDATE => {
                 if wp.0 == 1 {
                     update::relaunch(hwnd);
@@ -1527,6 +1589,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if d.drag.busy() {
                         return;
                     }
+                    // O cursor ainda está sobre o dock (parte transparente entre os ícones
+                    // ampliados): o zoom fica; `edge_tick` solta quando ele sair de verdade.
+                    if d.mouse_over() {
+                        return;
+                    }
                     d.set_hover(0.0);
                 });
                 LRESULT(0)
@@ -1556,6 +1623,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if wp.0 == TIMER_MONITORS {
                     let _ = KillTimer(Some(hwnd), TIMER_MONITORS);
                     rebuild_docks();
+                    return LRESULT(0);
+                }
+                // Animação de janela na tela: o vidro espera (o `DwmFlush` dele trava um quadro) e
+                // a lista de apps fica para o próximo segundo.
+                if minimize::busy() && (wp.0 == TIMER_GLASS || wp.0 == TIMER_REFRESH) {
+                    if wp.0 == TIMER_GLASS {
+                        SetTimer(Some(hwnd), TIMER_GLASS, 150, None);
+                    }
                     return LRESULT(0);
                 }
                 let language_changed = wp.0 == TIMER_REFRESH && i18n::refresh_language();
@@ -1858,8 +1933,7 @@ fn main() -> windows::core::Result<()> {
                     DispatchMessageW(&msg);
                 }
                 step_docks();
-                minimize::frame();
-                let _ = DwmFlush();
+                minimize::wait_frame();
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;

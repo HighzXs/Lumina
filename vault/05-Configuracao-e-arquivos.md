@@ -1,0 +1,31 @@
+# 05 - Configuracao e arquivos
+
+Pasta: `%APPDATA%\ArcDockWin\` (via `apps::config_path()`). Atencao ao shell virtualizado: [[06-Compilar-e-instalar]].
+
+| Arquivo | Conteudo |
+|---|---|
+| `settings.txt` | `chave=valor` (cache em memoria; gravado a cada `set`) - ver chaves abaixo |
+| `animation.txt` | `enabled=1`, `effect=block` (block/genie/scale) |
+| `anim_custom.txt` | perfil do Bloco: `open_ms,min_ms,open_speed,min_speed,round,square,blur,fade,spring` |
+| `anim_presets.txt` | predefinicoes da animacao (`[nome]` + linhas do perfil) |
+| `glass_presets.txt` | predefinicoes do vidro (`[nome]` + `opacity,liquid,blur,sat,bright,tint`) |
+| `pinned.txt` | apps fixados (um caminho por linha ou `shell:AppsFolder\...`) |
+| `launches.txt` | contador de aberturas do lancador (pessoal; nao distribuir) |
+| `colors.db` | cache SQLite das cores dos apps |
+| `taskbar_state`, `minanimate_state`, `open_hidden` | estado para restaurar a barra do Windows / animacao nativa apos crash |
+| `claude_attention` | (hooks do Claude Code gravam/apagam) acende o aviso "Preciso da sua atencao" na barra |
+| `arcdockwin.log` / `.old.log` | diario curto + linhas `anim ...` |
+
+## Chaves de `settings.txt` conhecidas
+Dock: `icon_size`, `dock_radius`, `dock_opacity`, `dock_padding`, `icon_gap`, `dock_margin`, `magnify`, `magnify_scale`,
+`autohide`, `show_downloads`, `show_trash`, `stacks`, `window_previews`, `dock_all_monitors`, `taskbar_mode`.
+Vidro: `liquid_glass`, `own_blur`, `glass_blur`, `glass_sat`, `glass_bright`, `glass_tint`.
+Animacao: `light_anim`. Barra: `topbar_enabled`, `bar_all_monitors`, `stats`, `tray_color`, `clock_24h`, `clock_seconds`, `clock_date`, `mod.<nome>=zona,ordem,on` (stats, tray, clock, claude, codex, keyboard, power, control, desktop).
+Papel de parede animado: `wallpaper`, `wallpaper_last`, `wallpaper_dynamic`, `wallpaper_battery_pause`.
+Geral: `autostart` (grava `HKCU\...\Run\ArcDockWin`), `auto_update`, `pins_imported`, `win_key_launcher`.
+Booleanos: ausente = **ligado** (`flag()`), exceto os que usam `get(...)=="1"` (liquid_glass, own_blur, taskbar_mode...). Veja `config.rs`.
+
+## Pacote do amigo (instalador)
+`dist/ArcDockWin/`: `arcdockwin.exe`, `Instalar.bat`, `Desinstalar.bat`, `LEIA-ME.txt`, `config/` (animation, anim_custom, settings
+com `autostart=1`, `auto_update=0`, sem `pins_imported`). O `Instalar.bat` copia o exe para `%LOCALAPPDATA%\Programs\ArcDockWin`
+e as configs para `%APPDATA%\ArcDockWin`.

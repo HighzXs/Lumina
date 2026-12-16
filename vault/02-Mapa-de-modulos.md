@@ -1,0 +1,38 @@
+# 02 - Mapa de modulos (`src/`)
+
+Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o proposito.
+
+## Nucleo
+- `main.rs` - `main`, estrutura `Dock`, laco, molas (`spring`), auto-ocultar, zoom, janelas de vidro/conteudo, timers. Ver [[01-Arquitetura]].
+- `render.rs` - layout com zoom estilo macOS (`layout`, `box_rect`) e desenho do dock (`draw`, `Theme`, tinta, Liquid Glass).
+- `apps.rs` - apps fixados e abertos, icones, acoes de clique, importacao dos fixados da barra do Windows.
+- `config.rs` - le/grava `settings.txt` (`get/set/flag/number`) e todos os getters das opcoes.
+- `settings.rs` - janela de Configuracoes (paginas Dock, Aparencia, Animacoes, Barra do topo, Geral).
+- `i18n.rs` + `locales/*.tsv` - traducao embutida (chave = texto em portugues).
+- `log.rs` - `%APPDATA%\ArcDockWin\arcdockwin.log` (gira para `.old.log` acima de 64 KB).
+- `guard.rs`, `update.rs` - vigia e atualizador (ver [[01-Arquitetura]]).
+- `taskbar.rs` - esconde/restaura a barra de tarefas do Windows.
+
+## Animacoes e fluidez ([[03-Animacoes-e-fluidez]])
+- `minimize.rs` (~2300 linhas) - **o coracao**: animacao "Bloco" de abrir/minimizar janelas e de menus/paineis, thread de animacao, pool, pacing por vblank, benchmarks.
+- `animcfg.rs` - efeito escolhido (Bloco/Genio/Escala) e liga/desliga (`animation.txt`).
+- `animprof.rs` - perfil editavel do Bloco (curvas, duracao, mola, desfoque de movimento) e predefinicoes.
+- `attention.rs` - icone pulando quando um app pede atencao.
+- `drag.rs` - arrastar icones (reordenar/fixar).
+- `preview.rs`, `tooltip.rs` - previa de janelas e balao com o nome do app.
+
+## Vidro ([[04-Vidro-e-desfoque]])
+- `glass.rs` - `Glass`: HostBackdropBrush do DWM **ou** desfoque proprio (captura + blur CPU + Composition).
+- `glassprof.rs` - ajustes do vidro (desfoque, saturacao, brilho, cor) e predefinicoes de vidro.
+- `tint.rs`, `colordb.rs` - cor do app maximizado (topbar toma a cor) e cache SQLite das cores.
+
+## Barra do topo e paineis
+- `topbar.rs` - a barra por monitor: modulos, relogio, bandeja, bloco de musica/Claude.
+- `panel.rs` (~2700) - sistema de paineis suspensos (widgets, paleta, animacao Bloco ao abrir/fechar).
+- Paineis: `calendar.rs`, `volume.rs`, `wifi.rs`, `bluetooth.rs`, `brightness.rs`, `control.rs` (Central de Controle),
+  `perf.rs` (CPU/RAM/GPU), `power.rs`, `keyboard.rs`, `music.rs` + `media.rs` (midia tocando),
+  `overflow.rs`, `tray.rs` (host da bandeja), `status.rs` (relogio/bateria/rede), `usage.rs` (uso do Claude/Codex).
+- `launcher.rs` - lancador tipo Spotlight (tecla Windows) com busca de apps, configuracoes, acoes, contas. Busca por apelido de executavel (`alias`): "cmd" acha o Prompt de Comando.
+- `winkey.rs` - tecla Windows sozinha abre o lancador.
+- `stacks.rs` - Downloads e Lixeira no fim do dock.
+- `wallpaper.rs` - plano de fundo animado por shader (`wallpaper.hlsl`).

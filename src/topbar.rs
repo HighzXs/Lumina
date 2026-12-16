@@ -91,6 +91,18 @@ const TIMER_USAGE: usize = 7;
 /// Relê o layout de teclado do app em foco: o Win+Espaço e o Alt+Shift não avisam ninguém.
 const TIMER_KEYBOARD: usize = 8;
 const KEYBOARD_MS: u32 = 400;
+/// Aviso do Claude: animação do bloco crescendo/encolhendo (um quadro por tique).
+const TIMER_ATTN: usize = 9;
+const ATTN_MS: f32 = 320.0;
+/// Texto do aviso e cor do Claude (laranja da marca).
+const ATTN_TEXT: &str = "Preciso da sua atenção";
+const CLAUDE_ORANGE: [u8; 3] = [217, 119, 87];
+/// Mini player da música: vigia do hover (abrir depois de MUSIC_HOVER_MS em cima do bloco,
+/// fechar MUSIC_AWAY_MS depois de sair do bloco e do player) e do progresso.
+const TIMER_MUSIC: usize = 10;
+const MUSIC_TICK_MS: u32 = 50;
+const MUSIC_HOVER_MS: u128 = 150;
+const MUSIC_AWAY_MS: u128 = 280;
 /// Largura (px) de cada fatia do brilho do wallpaper.
 const LUMA_BUCKET: usize = 16;
 pub(crate) const GLYPH_CPU: u16 = 0xE950;
@@ -129,6 +141,20 @@ thread_local! {
     static KEYBOARD_SEEN: Cell<(isize, usize)> = const { Cell::new((0, 0)) };
     /// Bateria mostrada no módulo de energia (None: sem bateria), igual em todas as barras.
     static BATTERY: Cell<Option<status::Battery>> = const { Cell::new(None) };
+    static MUSIC: RefCell<Option<MusicView>> = const { RefCell::new(None) };
+    /// Aviso do Claude: pedido (arquivo existe) e progresso da animação 0..1 (com o instante
+    /// do último tique).
+    static ATTN_ON: Cell<bool> = const { Cell::new(false) };
+    static ATTN_T: Cell<f32> = const { Cell::new(0.0) };
+    static ATTN_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Mini player: desde quando o mouse está no bloco, se já abriu por este hover (só abre de
+    /// novo depois de o mouse sair), desde quando o mouse está fora dos dois, e tiques.
+    static MUSIC_HOVER: Cell<Option<Instant>> = const { Cell::new(None) };
+    static MUSIC_SHOWN: Cell<bool> = const { Cell::new(false) };
+    static MUSIC_AWAY: Cell<Option<Instant>> = const { Cell::new(None) };
+    static MUSIC_TICKS: Cell<u32> = const { Cell::new(0) };
+    /// Texto da música já cortado com "…" para caber: (texto inteiro, largura máx.) -> cortado.
+    static MUSIC_FIT: RefCell<Option<(String, u32, String)>> = const { RefCell::new(None) };
 }
 
 /// A barra existe (foi criada e não foi desligada nas Configurações).
@@ -156,6 +182,25 @@ enum Kind {
     Keyboard,
     /// Bateria (glifo e %) ou só o botão de energia; o clique abre o menu de energia.
     Power,
+    /// Música tocando: capa + "título · artista"; o clique pausa/toca, a roda troca de faixa.
+    Music,
+}
+
+/// Glifo de nota musical, no lugar da capa quando o app não manda uma.
+const GLYPH_MUSIC: u16 = 0xEC4F;
+/// Largura máxima do texto da música (px antes da escala) e lado da capa.
+const MUSIC_TEXT_W: f32 = 190.0;
+const MUSIC_COVER: f32 = 16.0;
+
+/// O que o módulo de música mostra (igual em todas as barras).
+struct MusicView {
+    title: String,
+    artist: String,
+    playing: bool,
+    /// Capa em RGBA (o pixmap da barra é RGBA; a de `media` vem em BGRA), já reduzida.
+    cover: Option<Pixmap>,
+    /// Cores do degradê de fundo (RGB), tiradas da capa.
+    colors: Option<[[u8; 3]; 2]>,
 }
 
 /// Glifo do botão de energia (PowerButton), no lugar da bateria quando não há uma.
@@ -468,6 +513,9 @@ impl Bar {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
         }
+        if let Some(fx) = &self.glass_fx {
+            fx.placed();
+        }
         self.redraw();
     }
 
@@ -526,6 +574,32 @@ impl Bar {
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = unsafe { t.GetMetrics(&mut m) };
         m.width.ceil()
+    }
+
+    /// `text` cortado com "…" para caber em `max` px (guarda o último resultado).
+    fn fit_text(&self, text: &str, max: f32) -> String {
+        let key = max.round() as u32;
+        if let Some(hit) = MUSIC_FIT.with_borrow(|c| c.as_ref().filter(|(t, k, _)| t == text && *k == key).map(|c| c.2.clone())) {
+            return hit;
+        }
+        let width = |t: &str| {
+            self.text_layout(&t.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 2000.0).map_or(0.0, |l| Self::text_width(&l))
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let out = if width(text) <= max {
+            text.to_string()
+        } else {
+            // Busca binária do maior começo que cabe com as reticências.
+            let (mut lo, mut hi) = (0usize, chars.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let t: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+                if width(&t) <= max { lo = mid } else { hi = mid - 1 }
+            }
+            chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+        };
+        MUSIC_FIT.with_borrow_mut(|c| *c = Some((text.to_string(), key, out.clone())));
+        out
     }
 
     /// Itens de um módulo a partir de x = 0 (a posição vem depois, em `relayout`).
@@ -614,6 +688,27 @@ impl Bar {
                     self.glyph_item(&mut items, 0.0, Kind::Power, &[(GLYPH_POWER, 1.0)]);
                 }
             },
+            // Capa (desenhada em `redraw`) ou nota + texto cortado; nada sem música.
+            Module::Music => MUSIC.with_borrow(|m| {
+                let Some(m) = m else { return };
+                let full = if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) };
+                let max = MUSIC_TEXT_W * s;
+                let fit = self.fit_text(&full, max);
+                let cw = MUSIC_COVER * s;
+                let mut text = Vec::new();
+                if m.cover.is_none()
+                    && let Some(t) = self.text_layout(&[GLYPH_MUSIC], &self.icon_fmt, cw + 4.0 * s)
+                {
+                    text.push((t, pad - 2.0 * s, 0.8));
+                }
+                let tx = pad + cw + 6.0 * s;
+                let mut r = tx + pad;
+                if let Some(t) = self.text_layout(&fit.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 1000.0) {
+                    r = tx + Self::text_width(&t) + pad + 2.0 * s;
+                    text.push((t, tx, if m.playing { 1.0 } else { 0.55 }));
+                }
+                items.push(Item { kind: Kind::Music, l: 0.0, r, text });
+            }),
             // Logo do provedor (desenhado em `redraw`) + % da sessão de 5 h.
             Module::Claude | Module::Codex => {
                 let p = if m == Module::Claude { Provider::Claude } else { Provider::Codex };
@@ -624,6 +719,16 @@ impl Bar {
                 if let Some(t) = self.text_layout(&value.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 200.0) {
                     lx += Self::text_width(&t);
                     text.push((t, gw + 2.0 * s + pad, 1.0));
+                }
+                // Aviso: o bloco cresce e escreve o pedido (o texto aparece no fim do crescimento).
+                let k = attn_ease();
+                if p == Provider::Claude
+                    && k > 0.0
+                    && let Some(t) = self.text_layout(&ATTN_TEXT.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 400.0)
+                {
+                    let tw = Self::text_width(&t) + 8.0 * s;
+                    text.push((t, lx + 8.0 * s, (k * k).min(1.0)));
+                    lx += tw * k;
                 }
                 items.push(Item { kind: Kind::Usage(p), l: 0.0, r: lx + pad, text });
             }
@@ -744,8 +849,13 @@ impl Bar {
         // Liquid Glass: sobre a área de trabalho, véu translúcido no lugar do vidro "cru"; sobre um
         // app, a barra continua na cor dele. Nos dois casos ganha o brilho de `liquid_sheen`.
         let liquid = config::liquid_glass();
+        let custom = config::glass_tint();
         let tint = match app {
             Some([r, g, b]) => [r, g, b, 255],
+            None if custom.is_some() => {
+                let [r, g, b] = custom.unwrap_or_default();
+                [r, g, b, ((config::dock_opacity() / 100.0 * 255.0) as u8).max(1)]
+            }
             None if liquid && light => [255, 255, 255, 46],
             None if liquid => [22, 22, 26, 78],
             None => [0, 0, 0, 1],
@@ -797,10 +907,67 @@ impl Bar {
                 pm.draw_pixmap(x, y, icon.as_ref(), &PixmapPaint::default(), id, None);
             }
         }
+        // Música: retângulo arredondado de fundo e a capa com cantos arredondados.
+        for (i, it) in self.items.iter().enumerate() {
+            if it.kind != Kind::Music {
+                continue;
+            }
+            let l = if app.is_some() { light } else { item_light[i] };
+            let m = 3.0 * s;
+            let bg = if l { [0, 0, 0, 22] } else { [255, 255, 255, 30] };
+            if let Some(p) = rounded_rect(it.l, m, it.r - it.l, h - 1.0 - 2.0 * m, 6.0 * s) {
+                // Degradê com as cores da capa: forte junto dela, mais suave à direita.
+                let grad = MUSIC.with_borrow(|mv| mv.as_ref().and_then(|v| v.colors)).and_then(|[a, b]| {
+                    tiny_skia::LinearGradient::new(
+                        tiny_skia::Point::from_xy(it.l, 0.0),
+                        tiny_skia::Point::from_xy(it.r, 0.0),
+                        vec![
+                            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(a[0], a[1], a[2], 245)),
+                            tiny_skia::GradientStop::new(0.35, tiny_skia::Color::from_rgba8(a[0], a[1], a[2], 230)),
+                            tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(b[0], b[1], b[2], 175)),
+                        ],
+                        tiny_skia::SpreadMode::Pad,
+                        Transform::identity(),
+                    )
+                });
+                match grad {
+                    Some(shader) => pm.fill_path(&p, &Paint { shader, anti_alias: true, ..Default::default() }, FillRule::Winding, id, None),
+                    None => pm.fill_path(&p, &solid(bg), FillRule::Winding, id, None),
+                }
+            }
+            MUSIC.with_borrow(|mv| {
+                let Some(cover) = mv.as_ref().and_then(|v| v.cover.as_ref()) else { return };
+                let side = MUSIC_COVER * s;
+                let (x, y) = ((it.l + PAD * s).round(), ((h - 1.0 - side) / 2.0).round());
+                let k = side / cover.width() as f32;
+                let pattern = tiny_skia::Pattern::new(
+                    cover.as_ref(),
+                    tiny_skia::SpreadMode::Pad,
+                    tiny_skia::FilterQuality::Bicubic,
+                    1.0,
+                    Transform::from_scale(k, k).post_translate(x, y),
+                );
+                let paint = Paint { shader: pattern, anti_alias: true, ..Default::default() };
+                if let Some(p) = rounded_rect(x, y, side, side, 3.5 * s) {
+                    pm.fill_path(&p, &paint, FillRule::Winding, id, None);
+                }
+            });
+        }
+        // Aviso do Claude: fundo laranja que acende junto com o crescimento.
+        let attn = attn_ease();
+        if attn > 0.0
+            && let Some(it) = self.items.iter().find(|i| i.kind == Kind::Usage(Provider::Claude))
+        {
+            let m = 3.0 * s;
+            let [r, g, b] = CLAUDE_ORANGE;
+            if let Some(p) = rounded_rect(it.l, m, it.r - it.l, h - 1.0 - 2.0 * m, 6.0 * s) {
+                pm.fill_path(&p, &solid([r, g, b, (235.0 * attn) as u8]), FillRule::Winding, id, None);
+            }
+        }
         // Logos de uso na mesma tinta dos glifos do item (preto ou branco conforme o fundo).
         for (i, it) in self.items.iter().enumerate() {
             let Kind::Usage(p) = it.kind else { continue };
-            let l = if app.is_some() { light } else { item_light[i] };
+            let l = if p == Provider::Claude && attn > 0.5 { false } else if app.is_some() { light } else { item_light[i] };
             // Mesma opacidade dos glifos do CPU/RAM (0,75 da tinta).
             let color = if l { [0, 0, 0, 168] } else { [255, 255, 255, 182] };
             if let Some(logo) = crate::usage::logo(p, (14.0 * s).round() as u32, color) {
@@ -828,7 +995,10 @@ impl Bar {
                 let Ok(brush) = target.CreateSolidColorBrush(&color, None) else { return false };
                 target.BeginDraw();
                 for (it, &il) in self.items.iter().zip(&item_light) {
-                    let c = if app.is_some() || il == light {
+                    let tinted = it.kind == Kind::Music && MUSIC.with_borrow(|mv| mv.as_ref().is_some_and(|v| v.colors.is_some()));
+                    let c = if tinted || (it.kind == Kind::Usage(Provider::Claude) && attn > 0.5) {
+                        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+                    } else if app.is_some() || il == light {
                         color
                     } else if il {
                         D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.88 }
@@ -982,7 +1152,7 @@ fn panel_for(kind: Kind) -> Option<(&'static str, fn() -> Box<dyn PanelContent>)
         Kind::Usage(Provider::Claude) => ("claude", || Box::new(crate::usage::UsagePanel::new(Provider::Claude))),
         Kind::Usage(Provider::Codex) => ("codex", || Box::new(crate::usage::UsagePanel::new(Provider::Codex))),
         Kind::Power => ("power", || Box::new(crate::power::PowerPanel { battery: true })),
-        Kind::Tray(_) | Kind::Desktop | Kind::Keyboard => return None,
+        Kind::Tray(_) | Kind::Desktop | Kind::Keyboard | Kind::Music => return None,
     })
 }
 
@@ -1038,10 +1208,196 @@ pub fn settings_changed() {
     update_usage();
     update_keyboard();
     update_battery();
+    poll_music();
     for_bars(|b| {
         b.relayout();
         b.redraw();
     });
+}
+
+/// Progresso do aviso do Claude com aceleração/freio (0..1).
+fn attn_ease() -> f32 {
+    let t = ATTN_T.get().clamp(0.0, 1.0);
+    // Sai rápido e assenta devagar (como uma mola sem quique).
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// O Claude pediu atenção? (Os hooks do Claude Code criam/apagam o arquivo.) Se mudou, anima.
+fn update_attention() {
+    let on = config::module_on(Module::Claude)
+        && crate::apps::config_path().with_file_name("claude_attention").exists();
+    if on != ATTN_ON.get() {
+        ATTN_ON.set(on);
+        ATTN_LAST.set(Some(Instant::now()));
+        unsafe { SetTimer(Some(MAIN.get()), TIMER_ATTN, 16, None) };
+    }
+}
+
+/// Um quadro da animação do aviso.
+fn attention_tick() {
+    let now = Instant::now();
+    let dt = ATTN_LAST.get().map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
+    ATTN_LAST.set(Some(now));
+    let dir = if ATTN_ON.get() { 1.0 } else { -1.0 };
+    let t = (ATTN_T.get() + dir * dt * 1000.0 / ATTN_MS).clamp(0.0, 1.0);
+    ATTN_T.set(t);
+    if t <= 0.0 || t >= 1.0 {
+        unsafe {
+            let _ = KillTimer(Some(MAIN.get()), TIMER_ATTN);
+        }
+    }
+    for_bars(|b| {
+        b.relayout();
+        b.redraw();
+    });
+}
+
+/// Traz a janela do app do Claude para a frente.
+fn focus_claude() {
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) || GetWindowTextLengthW(hwnd) == 0 {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if crate::apps::process_path(pid).to_lowercase().ends_with(r"\claude.exe") {
+                *(lp.0 as *mut HWND) = hwnd;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+    }
+    let mut found = HWND::default();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut HWND as isize));
+        if !found.is_invalid() {
+            if IsIconic(found).as_bool() {
+                let _ = ShowWindow(found, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(found);
+        }
+    }
+}
+
+/// Pega a música que `media` leu por último e, se mudou o que aparece, refaz as barras.
+fn update_music() {
+    if panel::is_open("music") {
+        panel::refresh();
+    }
+    let now = if config::module_on(Module::Music) { crate::media::current() } else { None };
+    let changed = MUSIC.with_borrow(|old| match (old, &now) {
+        (None, None) => false,
+        (Some(o), Some(n)) => {
+            o.title != n.title || o.artist != n.artist || o.playing != n.playing || o.cover.is_some() != n.cover.is_some() || o.colors != n.colors
+        }
+        _ => true,
+    });
+    if !changed {
+        return;
+    }
+    let view = now.map(|m| MusicView {
+        cover: m.cover.and_then(|px| {
+            // Reduz 4× (média de cada 4×4) e troca BGRA -> RGBA (os dois pré-multiplicados): a
+            // capa vem grande para o mini player e encolher direto dela serrilharia.
+            const F: usize = 4;
+            let n = crate::media::COVER as usize;
+            let m = n / F;
+            let mut out = vec![0u8; m * m * 4];
+            for y in 0..m {
+                for x in 0..m {
+                    let mut acc = [0u32; 4];
+                    for dy in 0..F {
+                        for dx in 0..F {
+                            let i = ((y * F + dy) * n + x * F + dx) * 4;
+                            for (c, a) in acc.iter_mut().enumerate() {
+                                *a += px[i + c] as u32;
+                            }
+                        }
+                    }
+                    let o = (y * m + x) * 4;
+                    let k = (F * F) as u32;
+                    out[o..o + 4].copy_from_slice(&[(acc[2] / k) as u8, (acc[1] / k) as u8, (acc[0] / k) as u8, (acc[3] / k) as u8]);
+                }
+            }
+            Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(m as u32, m as u32)?)
+        }),
+        colors: m.colors,
+        title: m.title,
+        artist: m.artist,
+        playing: m.playing,
+    });
+    MUSIC.with_borrow_mut(|m| *m = view);
+    for_bars(|b| {
+        b.relayout();
+        b.redraw();
+    });
+}
+
+/// Vigia do mini player (timer da barra `hwnd`, enquanto o mouse está no bloco da música ou o
+/// player está aberto): abre depois de um instante em cima do bloco, fecha quando o mouse sai
+/// dos dois e atualiza a barra de progresso.
+fn music_tick(hwnd: HWND) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    let inside = |r: RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+    let pill = with_bar(hwnd, |b| b.item_rect(Kind::Music)).flatten();
+    let on_pill = pill.is_some_and(inside);
+    if panel::is_open("music") {
+        let held = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) } as u16 & 0x8000 != 0;
+        if on_pill || panel::window_rect("music").is_some_and(inside) || held {
+            MUSIC_AWAY.set(None);
+        } else {
+            let since = MUSIC_AWAY.get().unwrap_or_else(Instant::now);
+            MUSIC_AWAY.set(Some(since));
+            if since.elapsed().as_millis() >= MUSIC_AWAY_MS {
+                MUSIC_AWAY.set(None);
+                panel::close();
+                return;
+            }
+        }
+        // Progresso andando: redesenha 4× por segundo.
+        let n = MUSIC_TICKS.get().wrapping_add(1);
+        MUSIC_TICKS.set(n);
+        if n % 5 == 0 {
+            panel::refresh();
+        }
+        return;
+    }
+    MUSIC_AWAY.set(None);
+    match pill {
+        Some(rect) if on_pill => {
+            if MUSIC_SHOWN.get() {
+                return;
+            }
+            let since = MUSIC_HOVER.get().unwrap_or_else(Instant::now);
+            MUSIC_HOVER.set(Some(since));
+            // Outro painel aberto (ex.: calendário): o hover não troca por cima dele.
+            if since.elapsed().as_millis() >= MUSIC_HOVER_MS && !panel::any_open() && crate::media::current().is_some() {
+                MUSIC_SHOWN.set(true);
+                MUSIC_HOVER.set(None);
+                panel::toggle("music", rect, || Box::new(crate::music::MusicPanel::new()));
+            }
+        }
+        _ => {
+            MUSIC_HOVER.set(None);
+            MUSIC_SHOWN.set(false);
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_MUSIC);
+            }
+        }
+    }
+}
+
+/// Pede uma releitura da música (em outra thread; a resposta chega como `control::WM_UPDATE`).
+fn poll_music() {
+    if config::module_on(Module::Music) {
+        crate::media::refresh(None);
+    } else {
+        update_music();
+    }
 }
 
 /// Relê a bateria e, se o nível ou a tomada mudou, refaz as barras.
@@ -1224,6 +1580,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if hot != b.hot {
                         b.hot = hot;
                         b.redraw();
+                        if hot == Some(Kind::Music) {
+                            SetTimer(Some(hwnd), TIMER_MUSIC, MUSIC_TICK_MS, None);
+                        }
                     }
                 });
                 LRESULT(0)
@@ -1242,6 +1601,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match hit {
                     Some((Kind::Tray(_), _)) => tray_click(hwnd, lp, TrayButton::Left),
                     Some((Kind::Desktop, _)) => crate::apps::show_desktop(),
+                    // Com o aviso aceso, o clique leva ao Claude em vez de abrir o painel de uso.
+                    Some((Kind::Usage(Provider::Claude), _)) if ATTN_ON.get() => focus_claude(),
+                    Some((Kind::Music, _)) => crate::media::refresh(Some(crate::media::Action::PlayPause)),
                     Some((Kind::Keyboard, _)) => {
                         // Fora do borrow da barra: o menu roda um laço de mensagens.
                         if let Some(anchor) = with_bar(hwnd, |b| b.anchor(Kind::Keyboard)) {
@@ -1276,6 +1638,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let x = (lp.0 & 0xffff) as i16 as i32;
                 let steps = ((wp.0 >> 16) as u16 as i16) as f32 / WHEEL_DELTA as f32;
                 let hit = with_bar(hwnd, |b| b.hit((x - b.rect.left) as f32)).flatten();
+                if hit == Some(Kind::Music) {
+                    // Roda para baixo: próxima faixa; para cima: a anterior.
+                    let a = if steps < 0.0 { crate::media::Action::Next } else { crate::media::Action::Previous };
+                    crate::media::refresh(Some(a));
+                }
                 if hit == Some(Kind::Keyboard) {
                     // Roda para baixo: próximo layout; para cima: o anterior.
                     crate::keyboard::cycle(steps < 0.0);
@@ -1296,13 +1663,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER => {
                 match wp.0 {
                     TIMER_CLOCK => update_clock(),
+                    // Animação de janela na tela: o que é periódico espera o próximo tique (cada
+                    // um custa milissegundos que faltariam ao quadro).
+                    TIMER_STATS | TIMER_USAGE | TIMER_KEYBOARD | TIMER_MUSIC if crate::minimize::busy() => {}
                     TIMER_STATS => {
                         update_stats();
                         update_battery();
+                        poll_music();
                         panel::notify(crate::control::TICK, 0);
                     }
                     TIMER_USAGE => update_usage(),
-                    TIMER_KEYBOARD => update_keyboard(),
+                    TIMER_KEYBOARD => {
+                        update_keyboard();
+                        update_attention();
+                    }
+                    TIMER_ATTN => attention_tick(),
+                    TIMER_MUSIC => music_tick(hwnd),
                     TIMER_REBUILD => {
                         let _ = KillTimer(Some(hwnd), TIMER_REBUILD);
                         rebuild();
@@ -1351,8 +1727,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             crate::bluetooth::WM_BT_RADIO
             | crate::bluetooth::WM_BT_PANEL
-            | crate::wifi::WM_WIFI
-            | crate::control::WM_UPDATE => {
+            | crate::wifi::WM_WIFI => {
+                panel::notify(msg, wp.0);
+                LRESULT(0)
+            }
+            crate::control::WM_UPDATE => {
+                update_music();
                 panel::notify(msg, wp.0);
                 LRESULT(0)
             }
@@ -1595,6 +1975,7 @@ pub fn create() {
         update_usage();
         SetTimer(Some(hwnd), TIMER_KEYBOARD, KEYBOARD_MS, None);
         update_keyboard();
+        poll_music();
         update_battery();
         crate::bluetooth::watch(hwnd);
         // Eventos de janela (foco, minimizar, mover, maximizar) relêem a cor do app.
@@ -1652,7 +2033,7 @@ unsafe extern "system" fn on_window_event(
     }
     let ours = BARS.with(|b| b.try_borrow().ok().map(|g| g.iter().any(|b| hwnd == b.hwnd || hwnd == b.glass)));
     // A animação de minimizar (minimize.rs) gera um evento por quadro.
-    if ours != Some(false) || hwnd == crate::minimize::overlay() {
+    if ours != Some(false) || hwnd == crate::minimize::overlay() || hwnd == crate::minimize::anim_layer() {
         return;
     }
     // Só janelas de topo: as internas dos apps (vídeo, progresso...) geram eventos sem parar.

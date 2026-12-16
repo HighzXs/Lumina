@@ -177,6 +177,16 @@ pub fn set_win_key_launcher(on: bool) {
     set_flag("win_key_launcher", on);
 }
 
+/// Modo leve das animações: sem desfoque de movimento e no máximo ~60 quadros por segundo
+/// (desligado por padrão).
+pub fn light_anim() -> bool {
+    get("light_anim").is_some_and(|v| v == "1")
+}
+
+pub fn set_light_anim(on: bool) {
+    set_flag("light_anim", on);
+}
+
 /// Esconder o dock quando uma janela encosta nele.
 pub fn autohide() -> bool {
     flag("autohide")
@@ -226,6 +236,67 @@ pub fn liquid_glass() -> bool {
 
 pub fn set_liquid_glass(on: bool) {
     set_flag("liquid_glass", on);
+}
+
+/// Intensidade do desfoque próprio (0..100%; 50 = padrão).
+pub fn glass_blur() -> f32 {
+    number("glass_blur", 50.0, 0.0, 100.0).round()
+}
+
+pub fn set_glass_blur(v: f32) {
+    set("glass_blur", v.round().to_string());
+}
+
+/// Saturação do fundo desfocado (0..200%; 100 = como está).
+pub fn glass_sat() -> f32 {
+    number("glass_sat", 100.0, 0.0, 200.0).round()
+}
+
+pub fn set_glass_sat(v: f32) {
+    set("glass_sat", v.round().to_string());
+}
+
+/// Brilho do fundo desfocado (-50..+50; 0 = como está).
+pub fn glass_bright() -> f32 {
+    number("glass_bright", 0.0, -50.0, 50.0).round()
+}
+
+pub fn set_glass_bright(v: f32) {
+    set("glass_bright", v.round().to_string());
+}
+
+/// `RRGGBB` (com ou sem `#`) para a cor.
+pub fn parse_hex(v: &str) -> Option<[u8; 3]> {
+    let v = v.trim().trim_start_matches('#');
+    if v.len() != 6 || !v.is_ascii() {
+        return None;
+    }
+    let n = u32::from_str_radix(v, 16).ok()?;
+    Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+}
+
+/// Cor da tinta do vidro escolhida; `None` = automática (pelo tema do Windows).
+pub fn glass_tint() -> Option<[u8; 3]> {
+    get("glass_tint").and_then(|v| parse_hex(&v))
+}
+
+pub fn set_glass_tint(c: Option<[u8; 3]>) {
+    set("glass_tint", c.map_or("auto".into(), |[r, g, b]| format!("{r:02X}{g:02X}{b:02X}")));
+}
+
+/// Desfoque próprio do vidro (foto do fundo + desfoque no app), em vez do desfoque do Windows.
+/// Entra sozinho quando o Windows está com os efeitos de transparência desligados.
+/// `None` = automático (liga só se o Windows estiver sem efeitos de transparência).
+pub fn own_blur() -> Option<bool> {
+    get("own_blur").and_then(|v| match v.as_str() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    })
+}
+
+pub fn set_own_blur(on: bool) {
+    set_flag("own_blur", on);
 }
 
 /// Barra superior (menus, relógio, bandeja, módulos). Padrão: ligada.
@@ -317,6 +388,9 @@ pub enum Module {
     /// Bateria (glifo e %) e o menu de energia: bloquear, suspender, sair, reiniciar e
     /// desligar. Sem bateria, só o botão de energia.
     Power,
+    /// Música tocando agora: capa, título e artista num retângulo; o clique pausa/toca.
+    /// Só aparece com algo tocando (ou pausado) num app de mídia.
+    Music,
 }
 
 /// Zona da barra: a ordem dos módulos vale dentro de cada uma.
@@ -349,7 +423,7 @@ impl Zone {
 }
 
 impl Module {
-    pub const ALL: [Module; 9] = [
+    pub const ALL: [Module; 10] = [
         Module::Stats,
         Module::Clock,
         Module::Tray,
@@ -359,6 +433,7 @@ impl Module {
         Module::Desktop,
         Module::Keyboard,
         Module::Power,
+        Module::Music,
     ];
 
     fn key(self) -> &'static str {
@@ -372,6 +447,7 @@ impl Module {
             Module::Desktop => "desktop",
             Module::Keyboard => "keyboard",
             Module::Power => "power",
+            Module::Music => "music",
         }
     }
 
@@ -387,6 +463,7 @@ impl Module {
             Module::Desktop => "Mostrar área de trabalho",
             Module::Keyboard => "Idioma do teclado",
             Module::Power => "Bateria e energia",
+            Module::Music => "Música tocando",
         }
     }
 
@@ -399,6 +476,7 @@ impl Module {
             Module::Desktop => "Área de trabalho",
             Module::Keyboard => "Teclado",
             Module::Power => "Energia",
+            Module::Music => "Música",
             m => m.label(),
         }
     }
@@ -411,6 +489,8 @@ impl Module {
             Module::Tray => (Zone::Right, 0),
             Module::Control => (Zone::Right, 1),
             Module::Desktop => (Zone::Right, 2),
+            // Depois do CPU/RAM, à esquerda.
+            Module::Music => (Zone::Left, 1),
             // Depois da bandeja e antes da Central, como na barra de tarefas do Windows.
             Module::Claude | Module::Codex | Module::Keyboard | Module::Power => (Zone::Right, 0),
         }

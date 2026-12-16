@@ -177,7 +177,7 @@ pub fn context_menu(hwnd: HWND, source: &str, anchor: POINT) {
         }
         let _ = SetForegroundWindow(hwnd);
         let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN;
-        let cmd = TrackPopupMenu(menu, flags, anchor.x, anchor.y, None, hwnd, None);
+        let cmd = TrackPopupMenu(menu, flags | crate::minimize::menu_flags(), anchor.x, anchor.y, None, hwnd, None);
         let _ = DestroyMenu(menu);
         match (cmd.0 as usize, source) {
             (MENU_OPEN, TRASH) => open_trash(),

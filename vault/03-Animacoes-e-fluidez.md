@@ -1,0 +1,47 @@
+# 03 - Animacoes e fluidez (o trabalho de 60 fps)
+
+Tudo em `src/minimize.rs`. Resultado medido no PC do dono (monitor 60 Hz): **abrir 57-60 quadros/s,
+minimizar 57-62, menus 58-61, quase todos os intervalos de 17 ms** (antes: ~18-20 quadros/s, "3 quadros" na camera lenta).
+
+## A animacao "Bloco"
+Uma "foto" da janela vira um bloco retangular arredondado que voa entre a janela e o icone do dock
+(minimizar) ou do ponto de clique/icone ate a janela (abrir). Tambem vale para menus e paineis
+(saem do item e voltam a ele ao fechar). Perfil editavel em Configuracoes -> Animacoes ([[05-Configuracao-e-arquivos]]):
+curva de velocidade (pontos), duracao, mola ("Apple"), arredondamento, desfoque de movimento, "comeca a sumir em".
+
+## Causas da falta de fluidez e correcoes (o que o otimizador pode reaproveitar)
+1. **`DwmFlush` depois do trabalho** custava trabalho + 16,7 ms por quadro. Trocado por
+   `IDXGIOutput::WaitForVBlank` em `minimize::wait_frame()` (cai para `DwmFlush` se falhar).
+   Ritmo: **trabalhar logo apos o vblank, nao depois**.
+2. **Threads criadas a cada quadro** (~3 ms). Agora **pool fixo** (`mod pool`, ate 8 threads) com
+   `par_rows()` dividindo as linhas do quadro.
+3. **Laco de cor**: caminho de ponto fixo 16.16 quando ha 1 amostra; media por "lanes" empacotadas com varias;
+   **mips da foto em 1/2 e 1/4** (`half_size`) para blocos pequenos/rapidos.
+4. **Amostras de desfoque de movimento adaptativas**: `max_k` com orcamento de 45% do periodo do quadro;
+   teto por area `cap = (3_000_000/area).clamp(1,max_k)`; `k=1` com movimento < 8 px; `max_k` comeca em 4 para DIB > 1 Mpx.
+5. **Thread propria de animacao** (`anim_thread`, `THREAD_PRIORITY_HIGHEST`): o dock recebia uma enxurrada de
+   avisos de janela do Windows enquanto o app abria (10-40 ms por quadro). Agora o dock so monta o quadro 0 e
+   entrega (`send_job -> WM_ANIM_JOB`); a thread desenha e apresenta. Menus/paineis tambem (`ui_start -> WM_UI_JOB`).
+6. **Timers pesados esperam** durante `busy()` (`STARTING || JOBS > 0`): vidro, lista de apps, stats/musica da barra.
+7. **Foto da janela nova**: tirada aos 35 ms, repete a cada 20 ms se vier vazia (`blank()`), ate 150 ms;
+   mips construidos na thread da foto; foto que chega depois de 60% da animacao e ignorada ("tarde (ignorada)").
+8. **Primeiro passo espera um vblank** depois do quadro 0 (evita quadro duplo).
+
+## Modo leve
+Configuracoes -> Animacoes -> "Modo leve" (`light_anim=1`): sem desfoque de movimento e, em telas > 75 Hz,
+um quadro sim, um nao. Medido: normal 14,1 ms/quadro, leve 6,6 ms (janela 1000x700).
+
+## Como medir
+- Linhas `anim ...` no `arcdockwin.log`, ex.: `anim abrir: 21 quadros em 466 ms (45/s; tela 60 Hz), desenho medio 9.4 ms, ... intervalos [..]`.
+- Benchmarks (release): `cargo test --release bench_ -- --ignored --nocapture --test-threads=1`
+  (`bench_morph`, `bench_present`, `bench_parts`). `bench_present` (janela 1600x900): 25 -> 58 quadros/s normal, 35 -> 61 leve.
+- Problema restante (aceito): as vezes um quadro de 33 ms no 2o quadro do minimizar (~3 em 20).
+
+## Molas (fluidez do dock)
+`spring()` em `main.rs`: zoom do dock, esconder/mostrar, subida com o lancador (`WM_DOCK_LIFT`). Parametros
+`HOVER_RESPONSE`, `SLIDE_RESPONSE`, `SLIDE_DAMPING`. Mudar o alvo no meio nao da tranco (a velocidade continua).
+`animprof::spring` (controle "Mola") para o bloco.
+
+## Ideias para o sistema inteiro (se o otimizador quiser)
+- Desligar a animacao nativa de minimizar enquanto a propria roda (`disable_native`/`restore_native`, `MinAnimate`).
+- Padrao "thread de alta prioridade + pacing por vblank + pool fixo" serve para qualquer overlay animado.
