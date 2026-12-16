@@ -93,6 +93,7 @@ enum Opt {
     AnimFade,
     AnimSpring,
     AnimLight,
+    GameMode,
     Clock24,
     ClockSeconds,
     ClockDate,
@@ -396,7 +397,13 @@ fn toggle(o: Opt) {
             config::set_autohide(!config::autohide());
             crate::apply_settings(false);
         }
-        Opt::AnimLight => config::set_light_anim(!config::light_anim()),
+        Opt::AnimLight => {
+            config::set_light_anim(!config::light_anim());
+            // O modo leve também troca o vidro pelo parado.
+            crate::apply_settings(false);
+            crate::topbar::settings_changed();
+        }
+        Opt::GameMode => config::set_game_mode(!config::game_mode()),
         Opt::Downloads => {
             config::set_show_downloads(!config::show_downloads());
             crate::apply_settings(false);
@@ -406,7 +413,7 @@ fn toggle(o: Opt) {
             crate::apply_settings(false);
         }
         Opt::OwnBlur => {
-            config::set_own_blur(!crate::glass::own_active());
+            config::set_own_blur(config::own_blur() != Some(true));
             crate::apply_settings(false);
             crate::topbar::settings_changed();
         }
@@ -609,8 +616,8 @@ fn blocks(page: usize) -> Vec<Block> {
                 Block::Card(vec![Row::ToggleSub(
                     Opt::OwnBlur,
                     "Desfoque próprio (beta)",
-                    "Para quem está com os efeitos de transparência do Windows desligados. Pode reduzir o desempenho e o dock some de prints e gravações",
-                    crate::glass::own_active(),
+                    "Desfoca ao vivo o que está atrás. Pesa mais e o dock some de prints e transmissões",
+                    config::own_blur() == Some(true),
                 )]),
                 Block::Label("Personalizar o vidro"),
                 Block::Card(vec![
@@ -643,7 +650,7 @@ fn blocks(page: usize) -> Vec<Block> {
             let mut out = vec![Block::Card(vec![
                 Row::Toggle(Opt::Anim, "Animação ao minimizar janelas", on),
                 Row::Effect(on),
-                Row::ToggleSub(Opt::AnimLight, "Modo leve", "Sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos", config::light_anim()),
+                Row::ToggleSub(Opt::AnimLight, "Modo leve", "Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos", config::light_anim()),
             ])];
             // Editor só para o Bloco (os outros efeitos têm forma fixa).
             if on && animcfg::effect() == Effect::Block {
@@ -712,6 +719,12 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),
+            Block::Card(vec![Row::ToggleSub(
+                Opt::GameMode,
+                "Modo jogo",
+                "Com um jogo na tela, o dock solta ganchos, leituras de tela e desfoque e devolve memória",
+                config::game_mode(),
+            )]),
             Block::Label("Sobre"),
             Block::Card(vec![
                 Row::Info("Lumina", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),

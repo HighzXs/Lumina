@@ -1,7 +1,8 @@
-//! Fundo de vidro: o conteúdo atrás do dock desfocado pelo DWM (HostBackdropBrush),
-//! recortado num retângulo de cantos arredondados (raio 0 na topbar).
+//! Fundo de vidro, recortado num retângulo de cantos arredondados (raio 0 na topbar). Quatro
+//! jeitos de preencher, escolhidos por [`mode`]: o desfoque do DWM, o plano de fundo desfocado
+//! uma vez (still.rs), a foto da tela ao vivo (opção) e uma cor sólida (modo jogo).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use windows::UI::Composition::{
     CompositionStretch, CompositionSurfaceBrush, Compositor, SpriteVisual,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
@@ -52,17 +54,58 @@ pub fn shutdown() {
     }
 }
 
-/// Vidro de reserva (desfoque próprio), usado quando o Windows está com "Efeitos de
-/// transparência" desligado (aí o pincel do DWM vira um fundo sólido) ou quando o usuário liga
-/// "Desfoque próprio" nas Configurações.
+/// Com o que o vidro está preenchido.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Desfoque do Windows, ao vivo (precisa dos efeitos de transparência).
+    Dwm,
+    /// Plano de fundo desfocado uma vez (still.rs).
+    Still,
+    /// Foto da tela por cima das janelas (opção "Desfoque próprio").
+    Live,
+    /// Cor lisa, sem desfoque nenhum (modo jogo).
+    Solid,
+}
+
+/// Qual modo vale agora. Sem a transparência do Windows (ou no modo leve) o vidro é o parado:
+/// a foto ao vivo pesa e tira o dock das transmissões, então só com o usuário pedindo.
+pub fn mode() -> Mode {
+    choose(
+        crate::gamemode::cuts().solid,
+        crate::config::own_blur() == Some(true),
+        !windows_transparency() || crate::config::light_anim(),
+    )
+}
+
+fn choose(game: bool, live: bool, still: bool) -> Mode {
+    if game {
+        Mode::Solid
+    } else if live {
+        Mode::Live
+    } else if still {
+        Mode::Still
+    } else {
+        Mode::Dwm
+    }
+}
+
+/// Imagem enviada pelo app (foto ao vivo ou plano de fundo parado).
 #[derive(Default)]
-struct Own {
-    graphics: Option<CompositionGraphicsDevice>,
+struct Image {
     surface: Option<CompositionDrawingSurface>,
     dims: (i32, i32),
     brush: Option<CompositionSurfaceBrush>,
-    /// O pincel do visual é o próprio (e não o do DWM).
-    active: bool,
+}
+
+#[derive(Default)]
+struct Own {
+    graphics: Option<CompositionGraphicsDevice>,
+    live: Image,
+    still: Image,
+    /// Número da foto parada já enviada (still.rs).
+    still_made: u64,
+    /// Modo do pincel posto no visual.
+    shown: Option<Mode>,
     last: Option<Instant>,
     /// Retângulo da tela da última foto (a próxima só sai se a janela mudou de lugar ou tamanho).
     rect: Option<(i32, i32, i32, i32)>,
@@ -75,6 +118,8 @@ pub struct Glass {
     visual: SpriteVisual,
     shape: CompositionRoundedRectangleGeometry,
     own: RefCell<Own>,
+    /// Vidro sem desfoque visível (a topbar): nunca fotografa nem envia imagem.
+    idle: Cell<bool>,
 }
 
 impl Glass {
@@ -112,7 +157,15 @@ impl Glass {
             visual.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
             target.SetRoot(&visual)?;
 
-            Ok(Self { hwnd, _target: target, compositor, visual, shape, own: RefCell::new(Own::default()) })
+            Ok(Self {
+                hwnd,
+                _target: target,
+                compositor,
+                visual,
+                shape,
+                own: RefCell::new(Own::default()),
+                idle: Cell::new(false),
+            })
         }
     }
 
@@ -125,102 +178,182 @@ impl Glass {
         let _ = self.shape.SetSize(Vector2 { X: w, Y: h });
     }
 
+    /// Este vidro nunca aparece desfocado (fica com opacidade 0): não gasta foto nem imagem.
+    pub fn set_idle(&self) {
+        self.idle.set(true);
+    }
+
     /// O DWM guarda o que está atrás e só re-amostra quando a janela muda; quando um app
     /// fecha ou minimiza por trás, o vidro fica com a cor antiga. Um pincel novo força a releitura.
     pub fn refresh(&self) {
-        if own_active() {
-            self.refresh_own(false);
+        self.sync(true);
+    }
+
+    /// A janela de vidro acabou de ser posta/redimensionada.
+    pub fn placed(&self) {
+        self.sync(false);
+    }
+
+    /// A animação do dock parou: no desfoque ao vivo, uma foto final no lugar onde ele ficou.
+    pub fn settled(&self) {
+        if mode() == Mode::Live && !self.idle.get() {
+            self.refresh_live(true);
+        } else {
+            self.sync(false);
+        }
+    }
+
+    /// Põe no visual o pincel do modo atual e, se for imagem, na posição certa. `resample`: o que
+    /// está atrás mudou.
+    fn sync(&self, resample: bool) {
+        if self.idle.get() {
             return;
         }
-        let was_own = std::mem::replace(&mut self.own.borrow_mut().active, false);
-        if was_own {
+        match mode() {
+            Mode::Live => {
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
+                    return;
+                }
+                // Mesmo lugar e tamanho (e nada mudou atrás): a foto continua valendo. Mudou
+                // (animação do dock): no ritmo do limite de frequência, senão cada quadro pagaria uma foto.
+                let st = self.own.borrow();
+                let same = st.shown == Some(Mode::Live) && st.rect == Some((r.left, r.top, r.right, r.bottom));
+                drop(st);
+                if resample || !same {
+                    self.refresh_live(false);
+                }
+            }
+            Mode::Still => {
+                if !self.show_still() {
+                    // A foto ainda não saiu (chega por WM_STILL): até lá, o vidro do Windows.
+                    self.show_dwm(resample);
+                }
+            }
+            Mode::Dwm => self.show_dwm(resample),
+            Mode::Solid => self.show_solid(),
+        }
+    }
+
+    fn leave_live(&self, st: &mut Own, next: Mode) {
+        if st.shown == Some(Mode::Live) && next != Mode::Live {
             release_windows();
+        }
+        st.shown = Some(next);
+    }
+
+    fn show_dwm(&self, resample: bool) {
+        let mut st = self.own.borrow_mut();
+        if !resample && st.shown == Some(Mode::Dwm) {
+            return;
         }
         if let Ok(brush) = self.compositor.CreateHostBackdropBrush() {
             let _ = self.visual.SetBrush(&brush);
+            self.leave_live(&mut st, Mode::Dwm);
         }
     }
 
-    /// A janela de vidro acabou de ser posta/redimensionada: no desfoque próprio, refaz a foto.
-    pub fn placed(&self) {
-        if own_active() {
-            let mut r = RECT::default();
-            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut r) }.is_err() {
-                return;
-            }
-            // Mesmo lugar e tamanho: a foto continua valendo. Mudou (animação do dock): no ritmo
-            // do limite de frequência, senão cada quadro pagaria uma foto.
-            if self.own.borrow().rect != Some((r.left, r.top, r.right, r.bottom)) {
-                self.refresh_own(false);
-            }
-        } else if self.own.borrow().active {
-            // Desfoque próprio desligado: volta ao pincel do Windows.
-            self.refresh();
+    fn show_solid(&self) {
+        let mut st = self.own.borrow_mut();
+        if st.shown == Some(Mode::Solid) {
+            return;
+        }
+        let v = if crate::light_theme() { 243 } else { 32 };
+        if let Ok(brush) = self.compositor.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: v, G: v, B: v }) {
+            let _ = self.visual.SetBrush(&brush);
+            self.leave_live(&mut st, Mode::Solid);
         }
     }
 
-    /// A animação do dock parou: uma foto final, no lugar onde ele ficou.
-    pub fn settled(&self) {
-        if own_active() {
-            self.refresh_own(true);
+    /// `false` = não há foto parada ainda.
+    fn show_still(&self) -> bool {
+        let Some(shot) = crate::still::get() else { return false };
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
+            return false;
         }
+        let mut st = self.own.borrow_mut();
+        let st = &mut *st;
+        let fresh = st.still_made != shot.made;
+        if fresh {
+            let Some(graphics) = self.graphics(&mut st.graphics) else { return false };
+            if self.upload(&graphics, &mut st.still, &shot.px, shot.w, shot.h).is_none() {
+                return false;
+            }
+            st.still_made = shot.made;
+        }
+        let Some(brush) = &st.still.brush else { return false };
+        // A imagem fica presa à tela: mover ou redimensionar a janela só desloca o pincel.
+        let _ = brush.SetStretch(CompositionStretch::None);
+        let _ = brush.SetHorizontalAlignmentRatio(0.0);
+        let _ = brush.SetVerticalAlignmentRatio(0.0);
+        let down = crate::still::DOWN as f32;
+        let _ = brush.SetScale(Vector2 { X: down, Y: down });
+        let _ = brush.SetOffset(Vector2 { X: (shot.x - r.left) as f32, Y: (shot.y - r.top) as f32 });
+        if fresh || st.shown != Some(Mode::Still) {
+            let _ = self.visual.SetBrush(brush);
+            self.leave_live(st, Mode::Still);
+        }
+        true
     }
 
     /// Tira uma foto do que está atrás da janela (sem as janelas do dock), desfoca e usa de fundo.
     /// Chamar depois de a janela de vidro já estar no lugar. `force`: sem o limite de frequência.
-    pub fn refresh_own(&self, force: bool) {
+    fn refresh_live(&self, force: bool) {
         let mut st = self.own.borrow_mut();
+        let st = &mut *st;
         if !force && st.last.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) {
             return;
         }
         st.last = Some(Instant::now());
         let mut r = RECT::default();
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut r) }.is_err() {
+        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
             return;
         }
         st.rect = Some((r.left, r.top, r.right, r.bottom));
         exclude_own_windows();
         let Some((px, w, h)) = capture_blur(r) else { return };
-        if self.upload(&mut st, &px, w, h).is_none() {
+        let Some(graphics) = self.graphics(&mut st.graphics) else { return };
+        let dims = st.live.dims;
+        if self.upload(&graphics, &mut st.live, &px, w, h).is_none() {
             return;
         }
-        if !st.active {
-            if let Some(b) = &st.brush {
+        if let Some(b) = &st.live.brush {
+            let _ = b.SetStretch(CompositionStretch::Fill);
+            if st.shown != Some(Mode::Live) || dims != (w, h) {
                 let _ = self.visual.SetBrush(b);
-                st.active = true;
+                st.shown = Some(Mode::Live);
             }
         }
     }
 
-    fn upload(&self, st: &mut Own, px: &[u8], w: i32, h: i32) -> Option<()> {
+    fn graphics(&self, slot: &mut Option<CompositionGraphicsDevice>) -> Option<CompositionGraphicsDevice> {
+        if slot.is_none() {
+            let (device, _) = d3d()?;
+            *slot = Some(unsafe { self.compositor.cast::<ICompositorInterop>().ok()?.CreateGraphicsDevice(&device).ok()? });
+        }
+        slot.clone()
+    }
+
+    fn upload(&self, graphics: &CompositionGraphicsDevice, image: &mut Image, px: &[u8], w: i32, h: i32) -> Option<()> {
         use windows::Foundation::Size;
         use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
         use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
-        let (device, context) = d3d()?;
+        let (_, context) = d3d()?;
         unsafe {
-            if st.graphics.is_none() {
-                st.graphics = Some(self.compositor.cast::<ICompositorInterop>().ok()?.CreateGraphicsDevice(&device).ok()?);
-            }
-            if st.surface.is_none() || st.dims != (w, h) {
-                let surface = st
-                    .graphics
-                    .as_ref()?
+            if image.surface.is_none() || image.dims != (w, h) {
+                let surface = graphics
                     .CreateDrawingSurface(
                         Size { Width: w as f32, Height: h as f32 },
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
                         DirectXAlphaMode::Premultiplied,
                     )
                     .ok()?;
-                let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface).ok()?;
-                let _ = brush.SetStretch(CompositionStretch::Fill);
-                if st.active {
-                    let _ = self.visual.SetBrush(&brush);
-                }
-                st.surface = Some(surface);
-                st.brush = Some(brush);
-                st.dims = (w, h);
+                image.brush = Some(self.compositor.CreateSurfaceBrushWithSurface(&surface).ok()?);
+                image.surface = Some(surface);
+                image.dims = (w, h);
             }
-            let interop = st.surface.as_ref()?.cast::<ICompositionDrawingSurfaceInterop>().ok()?;
+            let interop = image.surface.as_ref()?.cast::<ICompositionDrawingSurfaceInterop>().ok()?;
             let mut at = POINT::default();
             let tex: ID3D11Texture2D = interop.BeginDraw(None, &mut at).ok()?;
             let region = D3D11_BOX {
@@ -246,11 +379,6 @@ impl Glass {
 // ---------------------------------------------------------------------------------------------
 // Desfoque próprio
 // ---------------------------------------------------------------------------------------------
-
-/// Usa o desfoque próprio: ligado nas Configurações ou o Windows está sem efeitos de transparência.
-pub fn own_active() -> bool {
-    crate::config::own_blur().unwrap_or_else(|| !windows_transparency())
-}
 
 /// "Efeitos de transparência" do Windows (Configurações > Personalização > Cores); relido a cada 1 s.
 fn windows_transparency() -> bool {
@@ -289,6 +417,8 @@ thread_local! {
 }
 
 /// Dispositivo D3D11 da thread (só para mandar a imagem borrada à Composition).
+/// Por software (WARP): só copia a imagem pronta, e o dispositivo de vídeo carregaria o driver e
+/// o compilador de shaders no processo (cerca de 35 MB a mais, medido numa Intel UHD).
 fn d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -296,7 +426,7 @@ fn d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows:
     if let Some(d) = D3D.with_borrow(Clone::clone) {
         return Some(d);
     }
-    for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+    for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
         let mut device = None;
         let mut context = None;
         let made = unsafe {
@@ -430,13 +560,7 @@ fn capture_blur(r: RECT) -> Option<(Vec<u8>, i32, i32)> {
             return None;
         }
     }
-    // Intensidade (0..100%): 1 a 7 pixels da foto reduzida por passada; 50% = 4 (padrão).
-    let radius = 1 + (crate::config::glass_blur() * 0.06).round() as usize;
-    for _ in 0..3 {
-        box_blur(&mut small, bw as usize, bh as usize, radius);
-    }
-    let sat = crate::config::glass_sat() / 100.0;
-    let bright = crate::config::glass_bright() * 2.55;
+    finish(&mut small, bw as usize, bh as usize);
     // Recorta a janela (sem a folga): amostra a foto reduzida, repetindo a borda se faltar.
     let (ow, oh) = ((w + DOWN - 1) / DOWN, (h + DOWN - 1) / DOWN);
     let mut out = vec![255u8; (ow * oh * 4) as usize];
@@ -446,15 +570,30 @@ fn capture_blur(r: RECT) -> Option<(Vec<u8>, i32, i32)> {
             let sx = (((r.left + x * DOWN + DOWN / 2) - sx0) / DOWN).clamp(0, bw - 1);
             let from = ((sy * bw + sx) * 4) as usize;
             let to = ((y * ow + x) * 4) as usize;
-            let (b, g, r) = (small[from] as f32, small[from + 1] as f32, small[from + 2] as f32);
-            let gray = 0.114 * b + 0.587 * g + 0.299 * r;
-            let adjust = |c: f32| (gray + (c - gray) * sat + bright).clamp(0.0, 255.0) as u8;
-            out[to] = adjust(b);
-            out[to + 1] = adjust(g);
-            out[to + 2] = adjust(r);
+            out[to..to + 3].copy_from_slice(&small[from..from + 3]);
         }
     }
     Some((out, ow, oh))
+}
+
+/// Desfoque, saturação e brilho escolhidos nas Configurações, numa imagem BGRA já reduzida.
+pub fn finish(px: &mut [u8], w: usize, h: usize) {
+    // Intensidade (0..100%): 1 a 7 pixels da foto reduzida por passada; 50% = 4 (padrão).
+    let radius = 1 + (crate::config::glass_blur() * 0.06).round() as usize;
+    for _ in 0..3 {
+        box_blur(px, w, h, radius);
+    }
+    let sat = crate::config::glass_sat() / 100.0;
+    let bright = crate::config::glass_bright() * 2.55;
+    if sat == 1.0 && bright == 0.0 {
+        return;
+    }
+    for p in px.chunks_exact_mut(4) {
+        let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let gray = 0.114 * b + 0.587 * g + 0.299 * r;
+        let adjust = |c: f32| (gray + (c - gray) * sat + bright).clamp(0.0, 255.0) as u8;
+        (p[0], p[1], p[2]) = (adjust(b), adjust(g), adjust(r));
+    }
 }
 
 /// Desfoque de caixa (horizontal e vertical) com borda repetida; o canal alfa fica como está.
@@ -489,5 +628,18 @@ fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
         for y in 0..h {
             px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&line[y * 3..y * 3 + 3]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jogo_vence_e_foto_ao_vivo_so_pedida() {
+        assert_eq!(choose(true, true, true), Mode::Solid);
+        assert_eq!(choose(false, true, true), Mode::Live);
+        assert_eq!(choose(false, false, true), Mode::Still);
+        assert_eq!(choose(false, false, false), Mode::Dwm);
     }
 }

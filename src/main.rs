@@ -5,6 +5,7 @@ mod apps;
 mod attention;
 mod colordb;
 mod config;
+mod gamemode;
 mod control;
 mod drag;
 mod bluetooth;
@@ -30,6 +31,7 @@ mod render;
 mod settings;
 mod stacks;
 mod status;
+mod still;
 mod taskbar;
 mod tint;
 mod tooltip;
@@ -82,6 +84,8 @@ const TIMER_REFRESH: usize = 2;
 const TIMER_EDGE: usize = 3;
 const TIMER_GLASS: usize = 4;
 const TIMER_MONITORS: usize = 5;
+/// Procura jogo na tela (modo jogo).
+const TIMER_GAME: usize = 6;
 /// Quanto tempo o dock continua visível depois que o motivo para ficar visível acabou.
 const HIDE_DELAY: Duration = Duration::from_millis(500);
 /// Tempo de subida e descida do dock ao aparecer/sumir (segundos).
@@ -496,7 +500,14 @@ impl Dock {
     /// O DWM nem sempre re-amostra o fundo do vidro quando um app minimiza/fecha por trás
     /// (fica com a cor do app). Esconder o vidro por um quadro e mostrar de novo força a releitura.
     fn nudge_glass(&mut self) {
-        if self.glass_rect.is_none() {
+        // Só o desfoque do Windows precisa disto (os outros modos não leem o que está atrás pelo DWM).
+        if glass::mode() == glass::Mode::Live {
+            if let Some(fx) = &self.glass_fx {
+                fx.refresh();
+            }
+            return;
+        }
+        if self.glass_rect.is_none() || glass::mode() != glass::Mode::Dwm {
             return;
         }
         unsafe {
@@ -670,13 +681,15 @@ impl Dock {
         let fullscreen = self.fullscreen_app();
         // Com a pilha da Downloads aberta o dock fica à vista (como no macOS).
         // Modo barra de tarefas: sempre à vista, como a barra do Windows.
+        // `tracking` também não vale em tela cheia: o dock descendo passa por baixo do cursor
+        // parado na borda, o "mouse entrou" o trazia de volta e ele ficava subindo e descendo.
         if (!fullscreen
             && (!config::autohide()
                 || config::taskbar_mode()
+                || self.tracking
                 || self.at_edge()
                 || self.mouse_over()
                 || !self.covered()))
-            || self.tracking
             || self.drag.busy()
             || MENU_OPEN.load(Ordering::Relaxed)
             || minimize::busy()
@@ -688,7 +701,7 @@ impl Dock {
             self.last_inside = Some(now);
         }
         // Zoom ligado, mas o cursor já saiu do dock (o WM_MOUSELEAVE pode ter sido ignorado).
-        if self.target == 1.0 && !self.tracking && !self.drag.busy() && !self.mouse_over() {
+        if self.target == 1.0 && !self.drag.busy() && (fullscreen || (!self.tracking && !self.mouse_over())) {
             self.set_hover(0.0);
         }
         // Aparecer é imediato; esconder espera a carência.
@@ -919,6 +932,72 @@ fn dib(w: i32, h: i32) -> (HGDIOBJ, *mut u8) {
 /// Aplica as opções do dock mudadas nas Configurações (ver `Dock::apply_settings`).
 pub fn apply_settings(reload: bool) {
     with_docks(|d| d.apply_settings(reload));
+    if glass::mode() == glass::Mode::Still {
+        still::refresh();
+    }
+}
+
+thread_local! {
+    /// Ganchos de janela do dock (auto-esconder e lista de apps).
+    static WINDOW_HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Liga ou tira os ganchos de janela. Sem eles (no jogo) o dock só confere a cada poucos segundos.
+fn watch_windows(on: bool) {
+    WINDOW_HOOKS.with_borrow_mut(|hooks| unsafe {
+        if !on {
+            for h in hooks.drain(..) {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(h);
+            }
+        } else if hooks.is_empty() {
+            for (from, to) in [
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            ] {
+                hooks.push(SetWinEventHook(from, to, None, Some(on_window_change), 0, 0, WINEVENT_OUTOFCONTEXT));
+            }
+        }
+    });
+}
+
+/// Intervalo da conferência da borda da tela (mais folgado no jogo).
+fn edge_ms() -> u32 {
+    if gamemode::active() { 250 } else { 50 }
+}
+
+fn refresh_ms() -> u32 {
+    if gamemode::active() { 3000 } else { 1000 }
+}
+
+/// Modo jogo ligou, desligou ou mudou de opções: aplica os cortes (pode repetir sem problema).
+pub fn apply_game() {
+    let active = gamemode::active();
+    let cuts = gamemode::cuts();
+    winkey::config_changed();
+    minimize::config_changed();
+    topbar::set_paused(cuts.bar);
+    watch_windows(!active);
+    wallpaper::apply();
+    if cuts.solid {
+        still::release();
+    }
+    with_docks(|d| {
+        unsafe {
+            let _ = SetTimer(Some(d.hwnd), TIMER_EDGE, edge_ms(), None);
+            let _ = SetTimer(Some(d.hwnd), TIMER_REFRESH, refresh_ms(), None);
+        }
+        if let Some(fx) = &d.glass_fx {
+            fx.refresh();
+        }
+        if !active {
+            d.apps_dirty = true;
+            d.cover_dirty = true;
+            d.refresh_tick();
+        }
+        d.redraw();
+    });
+    gamemode::process_cuts(cuts);
 }
 
 /// Recria as barras quando a topologia de monitores ou a opção de exibição muda.
@@ -1146,8 +1225,11 @@ unsafe fn create_dock(monitor: HMONITOR, bounds: RECT, primary: bool) -> Option<
         dock.refresh();
         dock.redraw();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 1000, None);
-        let _ = SetTimer(Some(hwnd), TIMER_EDGE, 50, None);
+        let _ = SetTimer(Some(hwnd), TIMER_REFRESH, refresh_ms(), None);
+        let _ = SetTimer(Some(hwnd), TIMER_EDGE, edge_ms(), None);
+        if primary {
+            let _ = SetTimer(Some(hwnd), TIMER_GAME, 1000, None);
+        }
         Some(dock)
     }
 }
@@ -1161,6 +1243,7 @@ fn dispose_dock(mut dock: Dock) {
         let _ = KillTimer(Some(dock.hwnd), TIMER_REFRESH);
         let _ = KillTimer(Some(dock.hwnd), TIMER_GLASS);
         let _ = KillTimer(Some(dock.hwnd), TIMER_MONITORS);
+        let _ = KillTimer(Some(dock.hwnd), TIMER_GAME);
         let _ = DestroyWindow(dock.hwnd);
         let _ = DestroyWindow(dock.glass);
     }
@@ -1630,6 +1713,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     rebuild_docks();
                     return LRESULT(0);
                 }
+                if wp.0 == TIMER_GAME {
+                    if gamemode::tick() {
+                        apply_game();
+                    }
+                    return LRESULT(0);
+                }
                 // Animação de janela na tela: o vidro espera (o `DwmFlush` dele trava um quadro) e
                 // a lista de apps fica para o próximo segundo.
                 if minimize::busy() && (wp.0 == TIMER_GLASS || wp.0 == TIMER_REFRESH) {
@@ -1651,6 +1740,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TIMER_REFRESH => {
                         if d.primary {
                             taskbar::ensure_hidden();
+                            // Plano de fundo, telas ou ajustes do vidro mudaram: foto nova.
+                            if glass::mode() == glass::Mode::Still {
+                                still::refresh();
+                            }
                         }
                         if d.refresh_tick() || language_changed {
                             d.redraw();
@@ -1736,7 +1829,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 context_menu(hwnd, target, anchor);
                 LRESULT(0)
             }
+            _ if msg == gamemode::MSG_GAME.load(Ordering::Acquire) => {
+                gamemode::signal(wp);
+                if gamemode::tick() {
+                    apply_game();
+                }
+                LRESULT(0)
+            }
+            _ if msg == gamemode::MSG_QUERY.load(Ordering::Acquire) => LRESULT(gamemode::status()),
+            _ if msg == gamemode::MSG_RELOAD.load(Ordering::Acquire) => {
+                config::reload();
+                animcfg::reload();
+                gamemode::tick();
+                apply_game();
+                LRESULT(0)
+            }
+            still::WM_STILL => {
+                with_docks(|d| {
+                    if let Some(fx) = &d.glass_fx {
+                        fx.refresh();
+                    }
+                });
+                LRESULT(0)
+            }
+            wallpaper::WM_THUMBS => {
+                panel::notify(msg, 0);
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE => {
+                // Plano de fundo trocado (inclusive cor sólida): o vidro parado refaz a foto.
+                if wp.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                    still::invalidate();
+                }
                 // Tema claro/escuro ou cor de destaque mudou: refaz as cores do dock.
                 with_dock(hwnd, |d| {
                     d.theme = Theme::new(light_theme(), accent_color());
@@ -1855,6 +1979,7 @@ fn main() -> windows::core::Result<()> {
         register(hinst, w!("Lumina"), Some(wndproc))?;
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        gamemode::register_messages();
         guard::spawn();
         // Uma vez só: os fixados da barra do Windows entram no dock antes de ela sumir.
         if !config::pins_imported() {
@@ -1917,13 +2042,7 @@ fn main() -> windows::core::Result<()> {
         );
 
         // O que encosta no dock (auto-esconder) e a lista de apps só mudam com estes eventos.
-        for (from, to) in [
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
-        ] {
-            let _ = SetWinEventHook(from, to, None, Some(on_window_change), 0, 0, WINEVENT_OUTOFCONTEXT);
-        }
+        watch_windows(true);
 
         // Parado: espera mensagens. Animando: um quadro por atualização da tela (DwmFlush
         // espera o próximo quadro do compositor), na taxa do monitor (60, 120, 144 Hz...).
@@ -1948,6 +2067,9 @@ fn main() -> windows::core::Result<()> {
             }
         }
         teardown();
+        // Na descarga, algum DLL carregado aqui troca o código de saída (0x87A, visto na 0.6.0):
+        // o vigia lia como queda e reabria o dock recém-fechado. Tudo já foi desmontado.
+        let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
     Ok(())
 }

@@ -135,6 +135,8 @@ thread_local! {
     static TRAY_BAR: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// Ganchos de eventos de janela da barra (tirados em `destroy`).
     static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+    /// Parada pelo modo jogo.
+    static PAUSED: Cell<bool> = const { Cell::new(false) };
     /// Sigla do layout de teclado atual ("PT", "EN"; vazia com um layout só), igual em
     /// todas as barras, e o (layout, nº de layouts) de que ela saiu.
     static KEYBOARD: RefCell<String> = const { RefCell::new(String::new()) };
@@ -367,6 +369,7 @@ impl Bar {
                 // Sem desfoque: a barra é transparente na área de trabalho e sólida
                 // (cor do app) sobre um app maximizado.
                 fx.set_opacity(0.0);
+                fx.set_idle();
             }
 
             Ok(Self {
@@ -416,6 +419,9 @@ impl Bar {
     /// Acha o app maximizado embaixo e pega a cor dele: do banco (colordb) se já houver;
     /// senão lê da tela e grava quando duas leituras seguidas concordam.
     fn update_tint(&mut self) {
+        if PAUSED.get() {
+            return;
+        }
         let mut next = 0;
         let hidden = panel::any_open() || self.fullscreen;
         let below = if hidden { crate::tint::Below::Window } else { crate::tint::below(self.rect) };
@@ -1973,17 +1979,66 @@ pub fn create() {
         poll_music();
         update_battery();
         crate::bluetooth::watch(hwnd);
-        // Eventos de janela (foco, minimizar, mover, maximizar) relêem a cor do app.
-        let hooks = [
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-        ]
-        .into_iter()
-        .map(|(from, to)| SetWinEventHook(from, to, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT))
-        .filter(|h| !h.is_invalid())
-        .collect();
-        HOOKS.with(|h| *h.borrow_mut() = hooks);
+        PAUSED.set(false);
+        hook_windows();
+    }
+}
+
+/// Eventos de janela (foco, minimizar, mover, maximizar) relêem a cor do app.
+fn hook_windows() {
+    unhook_windows();
+    let hooks = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    ]
+    .into_iter()
+    .map(|(from, to)| unsafe { SetWinEventHook(from, to, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT) })
+    .filter(|h| !h.is_invalid())
+    .collect();
+    HOOKS.with(|h| *h.borrow_mut() = hooks);
+}
+
+fn unhook_windows() {
+    HOOKS.with(|h| {
+        for hook in h.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+    });
+}
+
+/// Modo jogo: a barra para de ler CPU/RAM, música, uso, teclado e cor do app e tira os ganchos de
+/// janela. O relógio continua, e ela segue saindo da frente da tela cheia (aviso da AppBar).
+pub fn set_paused(on: bool) {
+    if !active() || PAUSED.replace(on) == on {
+        return;
+    }
+    let hwnd = MAIN.get();
+    if on {
+        unhook_windows();
+        unsafe {
+            for timer in [TIMER_STATS, TIMER_USAGE, TIMER_KEYBOARD, TIMER_MUSIC] {
+                let _ = KillTimer(Some(hwnd), timer);
+            }
+        }
+        for_bars(|b| unsafe {
+            b.tint_queued = false;
+            let _ = KillTimer(Some(b.hwnd), TIMER_TINT);
+            let _ = KillTimer(Some(b.hwnd), TIMER_TINT_EVENT);
+        });
+    } else {
+        hook_windows();
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_STATS, STATS_MS, None);
+            SetTimer(Some(hwnd), TIMER_USAGE, crate::usage::REFRESH_MS, None);
+            SetTimer(Some(hwnd), TIMER_KEYBOARD, KEYBOARD_MS, None);
+        }
+        update_usage();
+        update_keyboard();
+        poll_music();
+        for_bars(|b| b.update_tint());
     }
 }
 
@@ -1995,13 +2050,8 @@ pub fn destroy() {
         return;
     }
     panel::close();
-    HOOKS.with(|h| {
-        for hook in h.take() {
-            unsafe {
-                let _ = UnhookWinEvent(hook);
-            }
-        }
-    });
+    unhook_windows();
+    PAUSED.set(false);
     let bars = BARS.with(|b| b.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default());
     bars.into_iter().for_each(remove);
     AUDIO.with(|a| *a.borrow_mut() = None);

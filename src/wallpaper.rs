@@ -34,6 +34,8 @@ use windows::core::{BOOL, Interface, PCSTR, s, w};
 
 /// Pede à thread que releia o estilo e as opções.
 const WM_WALLPAPER: u32 = WM_APP + 90;
+/// Miniaturas da galeria prontas (postada para a janela do dock).
+pub const WM_THUMBS: u32 = WM_APP + 91;
 /// Quadros por segundo com o fundo visível.
 const FPS: u64 = 30;
 /// A cada quanto a thread confere janelas por cima, bateria, tema e monitores.
@@ -340,7 +342,7 @@ fn host() -> Option<HWND> {
     }
 }
 
-fn monitors() -> Vec<(HMONITOR, RECT)> {
+pub(crate) fn monitors() -> Vec<(HMONITOR, RECT)> {
     unsafe extern "system" fn add(hmon: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
@@ -531,6 +533,7 @@ fn run() {
             idle = covered(&list);
             paused_all = list.is_empty()
                 || idle.iter().all(|&c| c)
+                || crate::gamemode::cuts().wall
                 || (crate::config::wallpaper_battery_pause() && on_battery());
         }
         if paused_all {
@@ -626,9 +629,17 @@ fn thumbs_key() -> u64 {
     (secs / PERIOD) * 1000 + half_hour * 10 + dynamic as u64
 }
 
-/// Desenha as miniaturas numa thread, se as guardadas são de outro momento. Chamado ao abrir o
-/// dock e a Central: quando a galeria abre, elas já estão prontas (gerar leva ~2 s).
+/// Com o plano de fundo animado ligado, deixa as miniaturas prontas ao abrir o dock e a Central.
+/// Desligado, não desenha nada: criar o Direct3D só para isso carrega o compilador de shaders e o
+/// driver de vídeo (dezenas de MB) em quem nunca usa.
 pub fn prewarm() {
+    if crate::config::wallpaper().is_some() {
+        load_thumbs();
+    }
+}
+
+/// Desenha as miniaturas numa thread, se as guardadas são de outro momento (gerar leva ~2 s).
+fn load_thumbs() {
     let key = thumbs_key();
     if THUMBS.lock().ok().and_then(|t| t.as_ref().map(|(k, _)| *k)) == Some(key) {
         return;
@@ -642,7 +653,19 @@ pub fn prewarm() {
             *t = Some((key, shots));
         }
         THUMBS_BUSY.store(false, Ordering::Release);
+        unsafe {
+            if let Ok(dock) = FindWindowW(w!("Lumina"), None) {
+                let _ = PostMessageW(Some(dock), WM_THUMBS, WPARAM(0), LPARAM(0));
+            }
+        }
     });
+}
+
+/// Um quadro do estilo ligado (RGBA), para o vidro parado.
+pub fn snapshot(w: u32, h: u32) -> Option<tiny_skia::Pixmap> {
+    let style = crate::config::wallpaper()?;
+    let i = STYLES.iter().position(|(key, _)| *key == style)?;
+    render_image(&Gpu::new()?, i, w.max(1), h.max(1), look(), seconds())
 }
 
 /// Miniaturas guardadas (vazias se ainda não ficaram prontas).
@@ -674,7 +697,7 @@ pub struct WallpaperPanel;
 
 impl WallpaperPanel {
     pub fn new() -> Self {
-        prewarm();
+        load_thumbs();
         Self
     }
 }
@@ -735,7 +758,7 @@ impl crate::panel::PanelContent for WallpaperPanel {
             }
             Event::Toggle(DYNAMIC, on) => {
                 crate::config::set_wallpaper_dynamic(on);
-                prewarm();
+                load_thumbs();
             }
             Event::Toggle(BATTERY, on) => crate::config::set_wallpaper_battery_pause(on),
             _ => return false,

@@ -293,6 +293,7 @@ impl PanelContent for ControlCenter {
                 return self.view == View::Main;
             }
             WM_UPDATE => return self.view == View::Main,
+            crate::wallpaper::WM_THUMBS => return self.view == View::Wallpaper,
             _ => {}
         }
         // Todos ouvem: os blocos da tela principal mostram o estado deles.

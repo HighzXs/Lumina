@@ -174,7 +174,32 @@ pub fn init() {
         if SetWinEventHook(a, b, Some(module.into()), Some(on_menu), pid, 0, WINEVENT_INCONTEXT).is_invalid() {
             let _ = SetWinEventHook(a, b, None, Some(on_menu), pid, 0, WINEVENT_OUTOFCONTEXT);
         }
-        let _ = SetWinEventHook(
+    }
+    config_changed();
+}
+
+/// Animação ligada nas Configurações e não cortada pelo modo jogo.
+fn on() -> bool {
+    crate::animcfg::enabled() && !crate::gamemode::cuts().anim
+}
+
+thread_local! {
+    static WINDOW_HOOKS: std::cell::RefCell<Vec<HWINEVENTHOOK>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Ganchos de minimizar, abrir e foco (o de foco fotografa janelas: sai no jogo).
+fn window_hooks(on: bool) {
+    WINDOW_HOOKS.with_borrow_mut(|hooks| unsafe {
+        if !on {
+            for h in hooks.drain(..) {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(h);
+            }
+            return;
+        }
+        if !hooks.is_empty() {
+            return;
+        }
+        hooks.push(SetWinEventHook(
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZESTART,
             None,
@@ -182,13 +207,13 @@ pub fn init() {
             0,
             0,
             WINEVENT_OUTOFCONTEXT,
-        );
+        ));
         // Janela nova aparecendo ou voltando do minimizado: animação de abrir (efeito Bloco).
         for ev in [EVENT_OBJECT_SHOW, EVENT_SYSTEM_MINIMIZEEND] {
-            let _ = SetWinEventHook(ev, ev, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            hooks.push(SetWinEventHook(ev, ev, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
         }
         // Janela em foco: foto de reserva para minimizar sem ter visto o clique no "_".
-        let _ = SetWinEventHook(
+        hooks.push(SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             None,
@@ -196,9 +221,8 @@ pub fn init() {
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-    }
-    config_changed();
+        ));
+    });
 }
 
 /// Saída do dock: desliga os ganchos e devolve a animação nativa.
@@ -227,7 +251,8 @@ pub fn config_changed() {
     } else {
         restore_if_idle();
     }
-    if !crate::animcfg::enabled() {
+    window_hooks(!crate::gamemode::cuts().anim);
+    if !on() {
         stop_hooks();
     } else if HOOK_THREAD.compare_exchange(0, u32::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         std::thread::spawn(hook_thread);
@@ -362,7 +387,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 
 /// Fotografa `hwnd` antes de minimizar e desliga a animação nativa até o minimizar vir.
 pub fn capture(hwnd: HWND) {
-    if !crate::animcfg::enabled() || overlay().is_invalid() {
+    if !on() || overlay().is_invalid() {
         return;
     }
     unsafe {
@@ -1751,7 +1776,7 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_o
         }
         _ => None,
     };
-    if !crate::animcfg::enabled() || overlay().is_invalid() || busy() || PENDING.with(|p| p.borrow().is_some()) {
+    if !on() || overlay().is_invalid() || busy() || PENDING.with(|p| p.borrow().is_some()) {
         if let Some(ex) = pre {
             unsafe { unhide(hwnd, ex) };
         }

@@ -50,6 +50,27 @@ fn number(key: &str, default: f32, min: f32, max: f32) -> f32 {
     get(key).and_then(|v| v.parse().ok()).unwrap_or(default).clamp(min, max)
 }
 
+/// O arquivo mudou por fora (WebDark): lê de novo na próxima consulta.
+pub fn reload() {
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = None;
+    }
+}
+
+/// Modo jogo: com um jogo na tela o dock corta o que pode atrapalhar. Padrão: ligado.
+pub fn game_mode() -> bool {
+    flag("game_mode")
+}
+
+pub fn set_game_mode(on: bool) {
+    set_flag("game_mode", on);
+}
+
+/// Um corte do modo jogo (`game_solid`, `game_anim`, `game_bar`...). Padrão: ligado.
+pub fn game(cut: &str) -> bool {
+    flag(&format!("game_{cut}"))
+}
+
 /// Plano de fundo animado: chave do estilo (veja `wallpaper::STYLES`); `None` = desligado (padrão).
 pub fn wallpaper() -> Option<String> {
     get("wallpaper").filter(|v| !v.is_empty() && v != "off")

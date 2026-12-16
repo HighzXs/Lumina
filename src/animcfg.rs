@@ -39,6 +39,11 @@ fn path() -> std::path::PathBuf {
     crate::apps::config_path().with_file_name("animation.txt")
 }
 
+/// O arquivo mudou por fora (WebDark): lê de novo na próxima consulta.
+pub fn reload() {
+    STATE.store(0, Ordering::Release);
+}
+
 fn load() -> u8 {
     let s = STATE.load(Ordering::Acquire);
     if s & 0x80 != 0 {

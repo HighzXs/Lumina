@@ -235,7 +235,6 @@ Seda	Silk
 Um desenho novo a cada 4 horas. Para quando uma janela cobre a tela.	A new design every 4 hours. Pauses when a window covers the screen.
 Admin	Admin
 Desfoque próprio	Own blur
-Para quem está com os efeitos de transparência do Windows desligados. Pode reduzir o desempenho e o dock some de prints e gravações	For when Windows transparency effects are off. May reduce performance, and the dock disappears from screenshots and recordings
 Personalizar o vidro	Customize the glass
 Intensidade do desfoque	Blur strength
 Saturação do fundo	Background saturation
@@ -254,3 +253,7 @@ Verde	Green
 Vermelho	Red
 Liquid Glass (beta)	Liquid Glass (beta)
 Desfoque próprio (beta)	Own blur (beta)
+Desfoca ao vivo o que está atrás. Pesa mais e o dock some de prints e transmissões	Blurs what is behind, live. Heavier, and the dock disappears from screenshots and streams
+Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos	Static glass, no motion blur and up to 60 frames per second: uses far less
+Modo jogo	Game mode
+Com um jogo na tela, o dock solta ganchos, leituras de tela e desfoque e devolve memória	While a game is on screen, the dock drops its hooks, screen reads and blur and frees memory

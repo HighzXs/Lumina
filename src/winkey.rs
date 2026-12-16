@@ -31,7 +31,7 @@ static COMBO: AtomicBool = AtomicBool::new(false);
 
 /// Liga ou desliga o gancho conforme a opção (no início e quando ela muda).
 pub fn config_changed() {
-    if !crate::config::win_key_launcher() {
+    if !crate::config::win_key_launcher() || crate::gamemode::cuts().winkey {
         let tid = THREAD.swap(0, Ordering::AcqRel);
         if tid != 0 && tid != u32::MAX {
             unsafe {
