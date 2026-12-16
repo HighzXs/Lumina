@@ -16,7 +16,8 @@ pasta sua e ligue os eventos abaixo. Precisa do Node.
 
 | Evento | comando |
 |---|---|
-| `Stop` | `node <pasta>/attention.js on codex` |
-| `UserPromptSubmit` | `node <pasta>/attention.js off codex` |
+| `Stop`, `PermissionRequest` | `node <pasta>/attention.js on codex` |
+| `UserPromptSubmit`, `PostToolUse` | `node <pasta>/attention.js off codex` |
 
-O Codex pede para você revisar ganchos novos antes de rodá-los.
+Gancho novo ou alterado só roda depois que você o revisa e marca como confiável (`/hooks` no Codex).
+Referência: https://developers.openai.com/codex/hooks
