@@ -20,6 +20,9 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 Dock: `icon_size`, `dock_radius`, `dock_opacity`, `dock_padding`, `icon_gap`, `dock_margin`, `magnify`, `magnify_scale`,
 `autohide`, `show_downloads`, `show_trash`, `stacks`, `window_previews`, `dock_all_monitors`, `taskbar_mode`.
 Vidro: `liquid_glass`, `own_blur`, `glass_blur`, `glass_sat`, `glass_bright`, `glass_tint`.
+
+Modo jogo (ausente = ligado): `game_mode`, `game_solid`, `game_anim`, `game_bar`, `game_winkey`, `game_wall`, `game_ram`.
+Quem muda o arquivo por fora manda `Lumina.Reload` para valer sem reiniciar.
 Animacao: `light_anim`. Barra: `topbar_enabled`, `bar_all_monitors`, `stats`, `tray_color`, `clock_24h`, `clock_seconds`, `clock_date`, `mod.<nome>=zona,ordem,on` (stats, tray, clock, claude, codex, keyboard, power, control, desktop).
 Papel de parede animado: `wallpaper`, `wallpaper_last`, `wallpaper_dynamic`, `wallpaper_battery_pause`.
 Geral: `autostart` (grava `HKCU\...\Run\Lumina`), `auto_update`, `pins_imported`, `win_key_launcher`.

@@ -2,26 +2,36 @@
 
 Arquivos: `glass.rs`, `glassprof.rs`, `render.rs` (tinta/Liquid), `panel.rs` (`Palette`), `topbar.rs`.
 
-## Vidro padrao (desfoque do Windows)
+## Os quatro modos (`glass::mode`, `choose`)
+| Modo | Quando | Custo | Aparece em print/transmissao |
+|---|---|---|---|
+| `Solid` | modo jogo com o corte `game_solid` | nenhum | sim |
+| `Live` | so com `own_blur=1` (opcao do usuario) | o mais alto | **nao** |
+| `Still` | transparencia do Windows desligada ou modo leve | uma foto, refeita so quando muda | sim |
+| `Dwm` | o resto (transparencia do Windows ligada) | o do Windows | sim |
+
+A transparencia do Windows e opcional: o dono nao quer que o app peca para ligar.
+
+## Vidro padrao (`Dwm`)
 `glass::Glass::new(hwnd, raio)`: `DwmSetWindowAttribute(DWMWA_USE_HOSTBACKDROPBRUSH)` + `Compositor` +
 `CreateHostBackdropBrush` num `SpriteVisual` recortado em retangulo arredondado. A janela de **conteudo**
-fica por cima e desenha so a tinta. **Problema:** se "Efeitos de transparencia" do Windows esta desligado
-(`HKCU\...\Themes\Personalize\EnableTransparency=0`, comum com otimizadores/plano Ultra Performance) o
-Windows entrega fundo **solido escuro** em vez de desfoque.
+fica por cima e desenha so a tinta. Com `EnableTransparency=0` o Windows entregaria um fundo solido escuro,
+por isso o modo vira `Still`.
 
-## Desfoque proprio (BETA)
-Liga **automatico** quando `EnableTransparency=0`; ou forcado em Configuracoes -> Aparencia ("Desfoque proprio (beta)",
-chave `own_blur`: ausente=auto, `1`=ligado, `0`=desligado). Como funciona (`Glass::refresh_own`):
-1. `exclude_own_windows()`: `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE=0x11)` em todas as janelas do processo,
-   para a foto nao pegar o proprio dock. **Efeito colateral: prints/gravacoes (Lightshot, OBS) nao mostram o dock.**
-2. `capture_blur(rect)`: `StretchBlt` (COLORONCOLOR, `SRCCOPY|CAPTUREBLT`) da tela virtual para 1/4 do tamanho,
-   com folga (`PAD`=32 px), 3 passadas de blur de caixa (raio 1-7 conforme "Intensidade do desfoque"), saturacao e brilho.
-3. Envia por D3D11 (`d3d()`, `UpdateSubresource`) para uma `CompositionDrawingSurface` (`ICompositorInterop::CreateGraphicsDevice`),
-   usada num `CompositionSurfaceBrush` (stretch Fill) no lugar do pincel do DWM.
-4. Quando recapturar: `placed()` (janela de vidro mudou de lugar/tamanho; limite 80 ms), `settled()` (animacao do dock parou),
-   `refresh()` (eventos/timers). **Nao** a cada quadro (travava o zoom).
-- Desempenho: ~0,5% de um nucleo parado. Mais pesado com paineis grandes/animacoes. Foto estatica: video atras nao anima o vidro.
-- `own_active()` decide o modo ao vivo (leitura do registro cacheada 1 s).
+## Vidro parado (`Still`, `still.rs`)
+O plano de fundo de cada monitor (`IDesktopWallpaper`, decodificado e encaixado com WIC em 1/4 do tamanho) e
+borrado uma vez e usado como pincel; a janela so desloca o pincel (`Offset` = origem da foto - janela).
+Refaz quando o plano de fundo muda (`SPI_SETDESKWALLPAPER`), ou a cada 60 s se quem pinta e outro programa
+(Wallpaper Engine: `PrintWindow` do Progman). Falha fica em cache 30 s (nao tenta a cada quadro).
+**Nao le a tela**, entao nao mostra janelas atras: so o plano de fundo.
+
+## Desfoque ao vivo (`Live`, so opcional)
+Configuracoes -> Aparencia -> "Desfoque proprio" (`own_blur=1`). `exclude_own_windows()` usa
+`WDA_EXCLUDEFROMCAPTURE`, por isso **o dock some de prints, Meet e OBS**. Ate a 0.6.0 isto ligava sozinho com a
+transparencia desligada (era a causa do dock sumir na transmissao). `capture_blur`: `StretchBlt` para 1/4 e blur de caixa.
+
+A imagem (`Still` e `Live`) vai para a Composition por um D3D11 **WARP**: o dispositivo de video carregava o
+driver e o compilador de shaders no processo (medido: 61 MB -> 24 MB de memoria privada parada).
 
 ## Personalizacao ([[05-Configuracao-e-arquivos]])
 Configuracoes -> Aparencia -> "Personalizar o vidro": `glass_blur` (0-100, padrao 50), `glass_sat` (0-200, 100),

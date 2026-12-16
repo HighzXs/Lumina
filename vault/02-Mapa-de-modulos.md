@@ -22,7 +22,9 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 - `preview.rs`, `tooltip.rs` - previa de janelas e balao com o nome do app.
 
 ## Vidro ([[04-Vidro-e-desfoque]])
-- `glass.rs` - `Glass`: HostBackdropBrush do DWM **ou** desfoque proprio (captura + blur CPU + Composition).
+- `glass.rs` - `Glass`: modos `Dwm`, `Still`, `Live` e `Solid` ([[04-Vidro-e-desfoque]]).
+- `still.rs` - foto borrada do plano de fundo para o vidro parado.
+- `gamemode.rs` - modo jogo: detecta o jogo, diz o que cortar, mensagens `Lumina.*` ([[07-Integracao-com-o-otimizador]]).
 - `glassprof.rs` - ajustes do vidro (desfoque, saturacao, brilho, cor) e predefinicoes de vidro.
 - `tint.rs`, `colordb.rs` - cor do app maximizado (topbar toma a cor) e cache SQLite das cores.
 

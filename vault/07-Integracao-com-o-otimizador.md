@@ -1,30 +1,22 @@
 # 07 - Integracao com o otimizador
 
-**Status: nenhuma decisao de integracao foi tomada.** O dono vai passar as instrucoes. Este arquivo lista pontos de
-encaixe e perguntas para nao supor nada.
+O WebDark leva o `lumina.exe` dentro dele, instala, atualiza e muda as opcoes (`dock.py`, tela Dock). O dock
+continua um programa separado, com o vigia.
 
-## Perguntas para o dono antes de mexer
-1. O otimizador e em que linguagem/stack? Roda como processo, servico ou app com UI?
-2. Integrar = (a) embutir o codigo Rust no otimizador, (b) o otimizador instala/inicia/configura o `lumina.exe`,
-   ou (c) extrair so tecnicas (ex.: pacing por vblank, pool, thread de animacao) para o codigo dele?
-3. O dock continua um app separado (com o vigia) ou vira modulo do otimizador?
-4. O otimizador desliga "Efeitos de transparencia" ou animacoes do Windows? Isso quebra o vidro padrao
-   (ver [[04-Vidro-e-desfoque]]) e e o motivo do desfoque proprio (beta).
-5. Licenca: o projeto e MIT (`LICENSE`); manter o aviso.
+## Mensagens registradas (`RegisterWindowMessageW`, para as janelas de classe `Lumina`)
+| Mensagem | Uso |
+|---|---|
+| `Lumina.Game` | `wParam` = PID do jogo, 0 = acabou. O aviso vence em 15 s (`gamemode::LEASE`): o WebDark repete a cada 4 s |
+| `Lumina.Query` | resposta: bit 0 = entende os avisos, bit 1 = modo jogo ligado. Docks antigas respondem 0 |
+| `Lumina.Reload` | le `settings.txt` e `animation.txt` de novo e aplica |
 
-## Pontos de encaixe prontos
-- **Configuracao por arquivo**: tudo se controla por `%APPDATA%\Lumina\settings.txt` ([[05-Configuracao-e-arquivos]]);
-  um otimizador pode escrever `light_anim=1`, `autostart=1`, `auto_update=0`, `own_blur`, etc. **O app so le
-  `settings.txt` no inicio (cache em memoria): para aplicar, reinicie o dock** (ou use a janela de Configuracoes).
-- **Executavel**: unico e portatil; `Instalar.bat` mostra o procedimento de instalacao.
-- **Sair/restaurar**: matar o processo aciona o vigia (`guard.rs`), que restaura barra do Windows e animacao nativa.
-- **Modo leve** (`light_anim=1`): reduz custo de animacao em PCs fracos.
-- **Funcoes reaproveitaveis** em `minimize.rs`: `wait_frame` (vblank), `mod pool` + `par_rows`, `anim_thread`,
-  `half_size` (mips), desfoque de movimento adaptativo ([[03-Animacoes-e-fluidez]]); em `glass.rs`: `capture_blur`, `box_blur`.
+Mensagem registrada tem numero dado pelo Windows: dock antiga ignora, sem erro.
 
-## Nao existe (ainda)
-API/IPC/CLI para controle externo, nem DLL. Se precisar, sera trabalho novo: ex. flags de linha de comando
-(`--guard` e `--after` ja existem em `main.rs`/`guard.rs`/`update.rs`) ou canal por arquivo/named pipe.
+## Modo jogo (`gamemode.rs`)
+Sem o WebDark tambem funciona: PID avisado na frente, ou tela cheia numa pasta de jogos / Direct3D exclusivo.
+Volta 4 s depois de o jogo sair da tela. Cortes (`game_*`): vidro liso, sem animacao de minimizar (nem os ganchos
+globais dela), barra parada, tecla Windows do Windows, plano de fundo pausado, memoria devolvida (prioridade
+baixa so sem os ganchos globais ligados). O dock nunca muda ajuste do Windows.
 
 ## Cuidados
 - Rodar dois otimizadores de vidro/animacao ao mesmo tempo gera conflito (ex.: animacao nativa de minimizar desligada por este app via `MinAnimate`).

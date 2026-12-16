@@ -25,3 +25,12 @@ Veja `../PROXIMOS.md` (anotacoes datadas do dono/Claude) e os `//!` no topo de c
 - Ícones do lançador: `WM_ICONS` (WM_APP+58) vai para a janela do dock, não para a barra do topo (que pode estar desligada). A pré-carga carrega o ícone de todos os apps do dia a dia.
 - Rolagem do lançador desliza: `Widget::List.offset`, `PanelContent::animating/step`, `TIMER_ANIM` em `panel.rs`.
 - A atualização é feita pelo WebDark (release `vX.Y.Z` com `lumina.exe`); `auto_update=0`.
+
+## Depois da 0.6.0 (branch `claude/leve-modo-jogo`, ainda sem release)
+
+- Vidro parado, desfoque ao vivo so como opcao, envio por WARP ([[04-Vidro-e-desfoque]]).
+- Modo jogo e conversa com o WebDark ([[07-Integracao-com-o-otimizador]]).
+- Corrigido: dock subindo e descendo em tela cheia com o cursor na borda; sair do dock reabria pelo vigia.
+- Medido (i7-9750H, jogo falso): memoria na RAM no jogo 79 -> 12 MB (privada igual, ~26 MB); CPU com o cursor na borda 12,4% -> ~0.
+- Para chegar nos usuarios: subir a versao, publicar o release e copiar o exe novo para `dock/` do WebDark.
+- Sem teste em jogo de verdade, Windows 10 ou outro PC.
