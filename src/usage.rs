@@ -75,7 +75,7 @@ impl Provider {
         }
     }
 
-    fn dir(self) -> PathBuf {
+    pub(crate) fn dir(self) -> PathBuf {
         let (env, sub) = match self {
             Provider::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
             Provider::Codex => ("CODEX_HOME", ".codex"),
@@ -266,7 +266,12 @@ static STATE: [Mutex<State>; 2] = [Mutex::new(State::new()), Mutex::new(State::n
 /// Uso da sessão de 5 h (o número da barra).
 pub fn session_percent(p: Provider) -> Option<u8> {
     let s = STATE[p.idx()].lock().ok()?;
-    s.limits.iter().find(|l| l.session).map(|l| l.percent.round().clamp(0.0, 100.0) as u8)
+    s.limits.iter().find(|l| l.session && !ended(l, now())).map(|l| l.percent.round().clamp(0.0, 100.0) as u8)
+}
+
+/// A janela já renovou: o número guardado não vale mais.
+fn ended(l: &Limit, now: i64) -> bool {
+    l.resets_at.is_some_and(|r| r <= now)
 }
 
 /// Relê os limites numa thread (e os tokens, se `with_tokens` e a última varredura já é velha).
@@ -286,10 +291,16 @@ pub fn refresh(p: Provider, with_tokens: bool) {
     }
     std::thread::spawn(move || {
         let dir = p.dir();
-        let (plan, limits) = match p {
+        let (mut plan, limits) = match p {
             Provider::Claude => fetch_claude(&dir),
             Provider::Codex => fetch_codex(&dir),
         };
+        // O Codex anota os limites nos próprios logs: serve quando a API não responde.
+        let logged = (p == Provider::Codex && limits.is_err()).then(|| codex_from_logs(&dir, now())).flatten();
+        let logged = logged.map(|(kind, l)| {
+            plan = plan.take().or(kind);
+            l
+        });
         let scan_now = state.lock().map(|mut s| std::mem::take(&mut s.want_tokens)).unwrap_or(false);
         let tokens = scan_now.then(|| match p {
             Provider::Claude => scan_claude(&dir),
@@ -304,7 +315,14 @@ pub fn refresh(p: Provider, with_tokens: bool) {
                     s.limits = l;
                     s.error = None;
                 }
-                Err(e) => s.error = Some(e),
+                Err(e) => {
+                    s.error = Some(e);
+                    match logged {
+                        Some(l) => s.limits = l,
+                        // Sem leitura nova, o que já renovou sai: senão a barra mostra o número velho para sempre.
+                        None => s.limits.retain(|l| !ended(l, now())),
+                    }
+                }
             }
             if let Some(t) = tokens {
                 s.tokens = Some(t);
@@ -433,6 +451,40 @@ fn codex_limits(v: &Value) -> Vec<Limit> {
         out.push(Limit { label, glyph, percent: percent as f32, resets_at, session: primary, window, model: None });
     }
     out
+}
+
+/// Último `rate_limits` anotado nos logs do Codex: (plano, limites). Janela que já renovou desde
+/// a anotação volta a 0%.
+fn codex_from_logs(dir: &Path, now: i64) -> Option<(Option<String>, Vec<Limit>)> {
+    let mut files = Vec::new();
+    collect_logs(&dir.join("sessions"), SystemTime::now() - Duration::from_secs(WEEK_SECS as u64 + 86400), &mut files);
+    files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
+    files.iter().take(5).find_map(|f| {
+        lines(f).filter(|l| l.contains("\"rate_limits\"")).filter_map(|l| codex_logged(&l, now)).last()
+    })
+}
+
+/// Uma linha `token_count` do log, no formato da API para aproveitar [`codex_limits`].
+fn codex_logged(line: &str, now: i64) -> Option<(Option<String>, Vec<Limit>)> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let rate = &v["payload"]["rate_limits"];
+    let window = |w: &Value| {
+        serde_json::json!({
+            "used_percent": w["used_percent"],
+            "limit_window_seconds": w["window_minutes"].as_i64().map(|m| m * 60),
+            "reset_at": w["resets_at"],
+        })
+    };
+    let mut limits = codex_limits(&serde_json::json!({
+        "rate_limit": { "primary_window": window(&rate["primary"]), "secondary_window": window(&rate["secondary"]) }
+    }));
+    for l in &mut limits {
+        if ended(l, now) {
+            l.percent = 0.0;
+            l.resets_at = None;
+        }
+    }
+    (!limits.is_empty()).then(|| (rate["plan_type"].as_str().map(capitalize), limits))
 }
 
 fn capitalize(s: &str) -> String {
@@ -699,7 +751,7 @@ impl PanelContent for UsagePanel {
         }
         if !s.limits.is_empty() {
             w.push(Widget::Label("Limites".into()));
-            for l in &s.limits {
+            for l in s.limits.iter().filter(|l| !ended(l, now())) {
                 let lvl = if l.percent >= 90.0 { 2 } else if l.percent >= 75.0 { 1 } else { 0 };
                 w.push(Widget::Meter {
                     glyph: l.glyph,
@@ -926,6 +978,18 @@ mod tests {
         for p in Provider::ALL {
             assert!(logo(p, 32, [0, 0, 0, 255]).is_some_and(|m| m.pixels().iter().any(|c| c.alpha() > 0)), "{p:?}");
         }
+    }
+
+    #[test]
+    fn codex_le_os_limites_do_log() {
+        let line = r#"{"timestamp":"2026-12-14T01:34:58.265Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":3.0,"window_minutes":300,"resets_at":1797229634},"secondary":{"used_percent":1.0,"window_minutes":10080,"resets_at":1797816434},"plan_type":"plus"}}}"#;
+        let (plan, l) = codex_logged(line, 1797229000).unwrap();
+        assert_eq!(plan.as_deref(), Some("Plus"));
+        assert!(l[0].session && l[0].percent == 3.0 && !l[1].session);
+        // A sessão de 5 h já renovou; a semana não.
+        let (_, l) = codex_logged(line, 1797300000).unwrap();
+        assert_eq!((l[0].percent, l[0].resets_at, l[1].percent), (0.0, None, 1.0));
+        assert!(codex_logged(r#"{"payload":{"rate_limits":null}}"#, 0).is_none());
     }
 
     #[test]

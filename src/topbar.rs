@@ -97,6 +97,8 @@ const ATTN_MS: f32 = 320.0;
 /// Texto do aviso e cor do Claude (laranja da marca).
 const ATTN_TEXT: &str = "Preciso da sua atenção";
 const CLAUDE_ORANGE: [u8; 3] = [217, 119, 87];
+const CODEX_GREEN: [u8; 3] = [16, 143, 112];
+const ASKERS: [(Module, Provider); 2] = [(Module::Claude, Provider::Claude), (Module::Codex, Provider::Codex)];
 /// Mini player da música: vigia do hover (abrir depois de MUSIC_HOVER_MS em cima do bloco,
 /// fechar MUSIC_AWAY_MS depois de sair do bloco e do player) e do progresso.
 const TIMER_MUSIC: usize = 10;
@@ -144,10 +146,10 @@ thread_local! {
     /// Bateria mostrada no módulo de energia (None: sem bateria), igual em todas as barras.
     static BATTERY: Cell<Option<status::Battery>> = const { Cell::new(None) };
     static MUSIC: RefCell<Option<MusicView>> = const { RefCell::new(None) };
-    /// Aviso do Claude: pedido (arquivo existe) e progresso da animação 0..1 (com o instante
-    /// do último tique).
-    static ATTN_ON: Cell<bool> = const { Cell::new(false) };
-    static ATTN_T: Cell<f32> = const { Cell::new(0.0) };
+    /// Aviso do Claude e do Codex (índice do provedor): pedido (alguma sessão espera) e progresso
+    /// da animação 0..1 (com o instante do último tique).
+    static ATTN_ON: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    static ATTN_T: Cell<[f32; 2]> = const { Cell::new([0.0; 2]) };
     static ATTN_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Mini player: desde quando o mouse está no bloco, se já abriu por este hover (só abre de
     /// novo depois de o mouse sair), desde quando o mouse está fora dos dois, e tiques.
@@ -727,9 +729,8 @@ impl Bar {
                     text.push((t, gw + 2.0 * s + pad, 1.0));
                 }
                 // Aviso: o bloco cresce e escreve o pedido (o texto aparece no fim do crescimento).
-                let k = attn_ease();
-                if p == Provider::Claude
-                    && k > 0.0
+                let k = attn_ease(p);
+                if k > 0.0
                     && let Some(t) = self.text_layout(&ATTN_TEXT.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 400.0)
                 {
                     let tw = Self::text_width(&t) + 8.0 * s;
@@ -959,21 +960,23 @@ impl Bar {
                 }
             });
         }
-        // Aviso do Claude: fundo laranja que acende junto com o crescimento.
-        let attn = attn_ease();
-        if attn > 0.0
-            && let Some(it) = self.items.iter().find(|i| i.kind == Kind::Usage(Provider::Claude))
-        {
+        // Aviso: fundo da cor da marca que acende junto com o crescimento.
+        for it in &self.items {
+            let Kind::Usage(p) = it.kind else { continue };
+            let attn = attn_ease(p);
+            if attn <= 0.0 {
+                continue;
+            }
             let m = 3.0 * s;
-            let [r, g, b] = CLAUDE_ORANGE;
-            if let Some(p) = rounded_rect(it.l, m, it.r - it.l, h - 1.0 - 2.0 * m, 6.0 * s) {
-                pm.fill_path(&p, &solid([r, g, b, (235.0 * attn) as u8]), FillRule::Winding, id, None);
+            let [r, g, b] = if p == Provider::Claude { CLAUDE_ORANGE } else { CODEX_GREEN };
+            if let Some(path) = rounded_rect(it.l, m, it.r - it.l, h - 1.0 - 2.0 * m, 6.0 * s) {
+                pm.fill_path(&path, &solid([r, g, b, (235.0 * attn) as u8]), FillRule::Winding, id, None);
             }
         }
         // Logos de uso na mesma tinta dos glifos do item (preto ou branco conforme o fundo).
         for (i, it) in self.items.iter().enumerate() {
             let Kind::Usage(p) = it.kind else { continue };
-            let l = if p == Provider::Claude && attn > 0.5 { false } else if app.is_some() { light } else { item_light[i] };
+            let l = if attn_ease(p) > 0.5 { false } else if app.is_some() { light } else { item_light[i] };
             // Mesma opacidade dos glifos do CPU/RAM (0,75 da tinta).
             let color = if l { [0, 0, 0, 168] } else { [255, 255, 255, 182] };
             if let Some(logo) = crate::usage::logo(p, (14.0 * s).round() as u32, color) {
@@ -1002,7 +1005,8 @@ impl Bar {
                 target.BeginDraw();
                 for (it, &il) in self.items.iter().zip(&item_light) {
                     let tinted = it.kind == Kind::Music && MUSIC.with_borrow(|mv| mv.as_ref().is_some_and(|v| v.colors.is_some()));
-                    let c = if tinted || (it.kind == Kind::Usage(Provider::Claude) && attn > 0.5) {
+                    let asking = matches!(it.kind, Kind::Usage(p) if attn_ease(p) > 0.5);
+                    let c = if tinted || asking {
                         D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
                     } else if app.is_some() || il == light {
                         color
@@ -1221,17 +1225,19 @@ pub fn settings_changed() {
     });
 }
 
-/// Progresso do aviso do Claude com aceleração/freio (0..1).
-fn attn_ease() -> f32 {
-    let t = ATTN_T.get().clamp(0.0, 1.0);
+/// Progresso do aviso com aceleração/freio (0..1).
+fn attn_ease(p: Provider) -> f32 {
+    let t = ATTN_T.get()[p.idx()].clamp(0.0, 1.0);
     // Sai rápido e assenta devagar (como uma mola sem quique).
     1.0 - (1.0 - t).powi(3)
 }
 
-/// O Claude pediu atenção? (Os hooks do Claude Code criam/apagam o arquivo.) Se mudou, anima.
+/// Alguma sessão do Claude ou do Codex espera o usuário? (Veja `waiting`.) Se mudou, anima.
 fn update_attention() {
-    let on = config::module_on(Module::Claude)
-        && crate::apps::config_path().with_file_name("claude_attention").exists();
+    let mut on = [false; 2];
+    for (m, p) in ASKERS {
+        on[p.idx()] = config::module_on(m) && crate::waiting::waiting(p);
+    }
     if on != ATTN_ON.get() {
         ATTN_ON.set(on);
         ATTN_LAST.set(Some(Instant::now()));
@@ -1244,10 +1250,14 @@ fn attention_tick() {
     let now = Instant::now();
     let dt = ATTN_LAST.get().map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
     ATTN_LAST.set(Some(now));
-    let dir = if ATTN_ON.get() { 1.0 } else { -1.0 };
-    let t = (ATTN_T.get() + dir * dt * 1000.0 / ATTN_MS).clamp(0.0, 1.0);
+    let (on, mut t, mut done) = (ATTN_ON.get(), ATTN_T.get(), true);
+    for (t, on) in t.iter_mut().zip(on) {
+        let dir = if on { 1.0 } else { -1.0 };
+        *t = (*t + dir * dt * 1000.0 / ATTN_MS).clamp(0.0, 1.0);
+        done &= *t == if on { 1.0 } else { 0.0 };
+    }
     ATTN_T.set(t);
-    if t <= 0.0 || t >= 1.0 {
+    if done {
         unsafe {
             let _ = KillTimer(Some(MAIN.get()), TIMER_ATTN);
         }
@@ -1258,8 +1268,8 @@ fn attention_tick() {
     });
 }
 
-/// Traz a janela do app do Claude para a frente.
-fn focus_claude() {
+/// Traz a janela do app do Claude ou do Codex para a frente.
+fn focus_app(p: Provider) {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) || GetWindowTextLengthW(hwnd) == 0 {
@@ -1267,16 +1277,23 @@ fn focus_claude() {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if crate::apps::process_path(pid).to_lowercase().ends_with(r"\claude.exe") {
-                *(lp.0 as *mut HWND) = hwnd;
+            let path = crate::apps::process_path(pid).to_lowercase();
+            let (want, found) = &mut *(lp.0 as *mut (Provider, HWND));
+            let ours = match want {
+                Provider::Claude => path.ends_with(r"\claude.exe"),
+                Provider::Codex => path.ends_with(r"\codex.exe") || path.contains(r"\openai.codex_"),
+            };
+            if ours {
+                *found = hwnd;
                 return BOOL(0);
             }
             BOOL(1)
         }
     }
-    let mut found = HWND::default();
+    let mut target = (p, HWND::default());
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut HWND as isize));
+        let _ = EnumWindows(Some(each), LPARAM(&mut target as *mut (Provider, HWND) as isize));
+        let found = target.1;
         if !found.is_invalid() {
             if IsIconic(found).as_bool() {
                 let _ = ShowWindow(found, SW_RESTORE);
@@ -1459,7 +1476,7 @@ fn update_keyboard() {
 
 /// Pede uma releitura do uso do Claude e do Codex; a resposta chega como `usage::WM_USAGE`.
 fn update_usage() {
-    for (m, p) in [(Module::Claude, Provider::Claude), (Module::Codex, Provider::Codex)] {
+    for (m, p) in ASKERS {
         if config::module_on(m) {
             crate::usage::refresh(p, false);
         }
@@ -1607,8 +1624,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match hit {
                     Some((Kind::Tray(_), _)) => tray_click(hwnd, lp, TrayButton::Left),
                     Some((Kind::Desktop, _)) => crate::apps::show_desktop(),
-                    // Com o aviso aceso, o clique leva ao Claude em vez de abrir o painel de uso.
-                    Some((Kind::Usage(Provider::Claude), _)) if ATTN_ON.get() => focus_claude(),
+                    // Com o aviso aceso, o clique leva ao app em vez de abrir o painel de uso.
+                    Some((Kind::Usage(p), _)) if ATTN_ON.get()[p.idx()] => {
+                        focus_app(p);
+                        crate::waiting::dismiss(p);
+                        update_attention();
+                    }
                     Some((Kind::Music, _)) => crate::media::refresh(Some(crate::media::Action::PlayPause)),
                     Some((Kind::Keyboard, _)) => {
                         // Fora do borrow da barra: o menu roda um laço de mensagens.

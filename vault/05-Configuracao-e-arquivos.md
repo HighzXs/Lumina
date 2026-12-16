@@ -13,7 +13,6 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 | `launches.txt` | contador de aberturas do lancador (pessoal; nao distribuir) |
 | `colors.db` | cache SQLite das cores dos apps |
 | `taskbar_state`, `minanimate_state`, `open_hidden` | estado para restaurar a barra do Windows / animacao nativa apos crash |
-| `claude_attention` | (hooks do Claude Code gravam/apagam) acende o aviso "Preciso da sua atencao" na barra |
 | `lumina.log` / `.old.log` | diario curto + linhas `anim ...` |
 
 ## Chaves de `settings.txt` conhecidas
@@ -32,3 +31,9 @@ Booleanos: ausente = **ligado** (`flag()`), exceto os que usam `get(...)=="1"` (
 `dist/Lumina/`: `lumina.exe`, `Instalar.bat`, `Desinstalar.bat`, `LEIA-ME.txt`, `config/` (animation, anim_custom, settings
 com `autostart=1`, `auto_update=0`, sem `pins_imported`). O `Instalar.bat` copia o exe para `%LOCALAPPDATA%\Programs\Lumina`
 e as configs para `%APPDATA%\Lumina`.
+
+## Aviso "Preciso da sua atencao" (fora do %APPDATA%)
+`~/.claude/lumina_attention/<session_id>` e `~/.codex/lumina_attention/<session_id>`: um arquivo por sessao esperando o
+usuario. Os ganchos (`hooks/attention.js`, veja `hooks/README.md`) criam e apagam; o clique no aviso apaga todos;
+arquivo com mais de 12 h e ignorado e removido. Nao pode ficar no %APPDATA%: Claude e Codex sao pacotes MSIX e o que
+gravam la vai para uma copia privada.

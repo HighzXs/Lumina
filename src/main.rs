@@ -40,6 +40,7 @@ mod tray;
 mod update;
 mod overflow;
 mod volume;
+mod waiting;
 mod wallpaper;
 mod wifi;
 mod winkey;

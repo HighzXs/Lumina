@@ -34,3 +34,9 @@ Veja `../PROXIMOS.md` (anotacoes datadas do dono/Claude) e os `//!` no topo de c
 - Medido (i7-9750H, jogo falso): memoria na RAM no jogo 79 -> 12 MB (privada igual, ~26 MB); CPU com o cursor na borda 12,4% -> ~0.
 - Para chegar nos usuarios: subir a versao, publicar o release e copiar o exe novo para `dock/` do WebDark.
 - Sem teste em jogo de verdade, Windows 10 ou outro PC.
+
+## Uso e aviso do Claude/Codex (depois da 0.6.0)
+Bugs corrigidos: o gancho gravava na pasta antiga (`ArcDockWin`) e dentro da copia privada MSIX; um arquivo so para
+todas as sessoes (uma apagava o aviso da outra); o Codex nao tinha aviso; sem a API, o % velho ficava na barra mesmo
+depois de renovar. O limite do Codex agora sai dos logs dele (`rate_limits`) quando o login vence.
+Falta: instalar os ganchos (so o dono pode aprovar; nada os instala para outros usuarios) e sair uma release.
