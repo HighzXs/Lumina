@@ -1647,6 +1647,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONUP => {
                 let hit = with_bar(hwnd, |b| b.hit(mouse_x(lp)).map(|k| (k, b.item_rect(k)))).flatten();
+                // Atraso entre o clique e a barra tratar a mensagem (fila ocupada = clique lento).
+                let lag = windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(GetMessageTime() as u32);
+                if lag > 80 {
+                    crate::log::line(&format!("barra: clique tratado {lag} ms depois de feito"));
+                }
                 match hit {
                     Some((Kind::Tray(_), _)) => tray_click(hwnd, lp, TrayButton::Left),
                     Some((Kind::Desktop, _)) => crate::apps::show_desktop(),

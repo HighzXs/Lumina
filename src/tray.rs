@@ -253,6 +253,9 @@ pub fn click(index: usize, button: TrayButton, anchor: POINT) {
         TrayButton::Right => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
         TrayButton::Double => &[WM_LBUTTONDBLCLK],
     };
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd) }.as_bool() {
+        crate::log::line(&format!("bandeja: o app do ícone {index} não responde (hwnd {h:#x})"));
+    }
     for &m in msgs {
         let (wp, lp) = if version >= NOTIFYICON_VERSION_4 {
             // wParam = MAKEWPARAM(x, y); lParam = MAKELPARAM(msg, uID)
@@ -316,6 +319,63 @@ fn match_topbar(hwnd: HWND) {
     }
 }
 
+/// Um ícone da bandeja (WM_COPYDATA) a repassar ao Explorer fora da thread da barra.
+struct Forward {
+    from: usize,
+    dw_data: usize,
+    data: Vec<u8>,
+}
+
+static FORWARD_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Forward>> = std::sync::OnceLock::new();
+
+/// Repassa ao Explorer, numa thread à parte e na mesma ordem, um aviso de ícone que já
+/// tratamos. O Explorer leva dezenas de ms por mensagem (mais de 150 ms numa rajada, como
+/// no registro de todos os ícones ao iniciar); esperar por ele na thread da barra deixava
+/// os cliques da barra lentos ou sem resposta.
+fn forward_later(cds: &COPYDATASTRUCT, from: WPARAM) {
+    let data = if cds.lpData.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }.to_vec()
+    };
+    let tx = FORWARD_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Forward>();
+        std::thread::spawn(move || forward_worker(rx));
+        tx
+    });
+    let _ = tx.send(Forward { from: from.0, dw_data: cds.dwData, data });
+}
+
+fn forward_worker(rx: std::sync::mpsc::Receiver<Forward>) {
+    let mut target = HWND::default();
+    while let Ok(f) = rx.recv() {
+        if target.is_invalid() || !unsafe { IsWindow(Some(target)) }.as_bool() {
+            match crate::taskbar::explorer_tray() {
+                Some(h) => target = h,
+                None => continue,
+            }
+        }
+        let cds = COPYDATASTRUCT { dwData: f.dw_data, cbData: f.data.len() as u32, lpData: f.data.as_ptr() as *mut c_void };
+        let started = std::time::Instant::now();
+        let mut result = 0usize;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                target,
+                WM_COPYDATA,
+                WPARAM(f.from),
+                LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                SMTO_NORMAL | SMTO_ABORTIFHUNG,
+                FORWARD_TIMEOUT_MS,
+                Some(&mut result),
+            );
+        }
+        let took = started.elapsed().as_millis();
+        if took > 500 {
+            crate::log::line(&format!("bandeja: Explorer levou {took} ms num ícone (fora da barra)"));
+        }
+    }
+}
+
 /// Repassa a mensagem ao Shell_TrayWnd do Explorer e devolve o resultado dele.
 /// SendMessageTimeout em vez de SendMessage para um Explorer travado não travar o dock;
 /// sem SMTO_BLOCK, para continuarmos atendendo mensagens enviadas a nós enquanto esperamos
@@ -323,6 +383,7 @@ fn match_topbar(hwnd: HWND) {
 fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let target = explorer()?;
     let mut result = 0usize;
+    let started = std::time::Instant::now();
     let ok = unsafe {
         SendMessageTimeoutW(
             target,
@@ -334,6 +395,11 @@ fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(&mut result),
         )
     };
+    // Cada repasse para o Explorer para a barra inteira enquanto espera: se demora, o clique atrasa.
+    let took = started.elapsed().as_millis();
+    if took > 50 {
+        crate::log::line(&format!("bandeja: Explorer levou {took} ms para responder (msg {msg:#x})"));
+    }
     (ok.0 != 0).then_some(LRESULT(result as isize))
 }
 
@@ -351,8 +417,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Trata o nosso caso antes, sem segurar empréstimo do estado durante o repasse
             // (o SendMessageTimeout pode reentrar neste wndproc).
             let own = if cds.dwData == 1 { unsafe { handle_tray(cds) } } else { None };
-            let fwd = forward(msg, wp, lp);
             if let Some((ok, changed)) = own {
+                // O app só precisa do nosso resultado: o Explorer recebe a cópia depois.
+                forward_later(cds, wp);
                 if changed {
                     if let Some(f) = STATE.with_borrow(|s| s.as_ref().map(|s| s.on_change)) {
                         f();
@@ -360,7 +427,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(ok as isize);
             }
-            return fwd.unwrap_or(LRESULT(0));
+            return forward(msg, wp, lp).unwrap_or(LRESULT(0));
         }
         WM_TIMER => {
             match wp.0 {
