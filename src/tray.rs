@@ -275,6 +275,44 @@ pub fn click(index: usize, button: TrayButton, anchor: POINT) {
     }
 }
 
+/// Lixeira da barra: pede ao app do ícone `index` de `icons()` que feche (WM_CLOSE à janela do
+/// ícone e às janelas de topo do mesmo processo). Não mata o processo: o app decide, e um que só
+/// recolhe para a bandeja continua rodando. Ícones do Explorer e nossos ficam de fora.
+pub fn close_app(index: usize) {
+    let Some(h) = STATE.with_borrow(|s| s.as_ref()?.icons.iter().filter(|e| !e.hidden).nth(index).map(|e| e.hwnd)) else {
+        return;
+    };
+    let hwnd = hwnd32(h);
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let path = crate::apps::process_path(pid).to_lowercase();
+        if pid == 0 || pid == windows::Win32::System::Threading::GetCurrentProcessId() || path.ends_with(r"\explorer.exe") {
+            crate::log::line(&format!("bandeja: lixeira ignorou o ícone {index} ({path})"));
+            return;
+        }
+        unsafe extern "system" fn each(win: HWND, lp: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let (want, sent, icon, to_icon) = &mut *(lp.0 as *mut (u32, u32, HWND, bool));
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(win, Some(&mut pid));
+                if pid == *want && PostMessageW(Some(win), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+                    *sent += 1;
+                    *to_icon |= win == *icon;
+                }
+                windows::core::BOOL(1)
+            }
+        }
+        let mut state = (pid, 0u32, hwnd, false);
+        let _ = EnumWindows(Some(each), LPARAM(&mut state as *mut (u32, u32, HWND, bool) as isize));
+        // Janela só de mensagens não aparece no EnumWindows.
+        if !state.3 {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        crate::log::line(&format!("bandeja: lixeira pediu para fechar {path} ({} janelas)", state.1));
+    }
+}
+
 fn broadcast_taskbar_created() {
     BROADCASTING.set(true);
     unsafe {

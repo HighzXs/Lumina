@@ -33,7 +33,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 - `panel.rs` (~2700) - sistema de paineis suspensos (widgets, paleta, animacao Bloco ao abrir/fechar).
 - Paineis: `calendar.rs`, `volume.rs`, `wifi.rs`, `bluetooth.rs`, `brightness.rs`, `control.rs` (Central de Controle),
   `perf.rs` (CPU/RAM/GPU), `power.rs`, `keyboard.rs`, `music.rs` + `media.rs` (midia tocando),
-  `overflow.rs`, `tray.rs` (host da bandeja; o repasse dos ícones ao Explorer roda numa thread à parte, para a barra não esperar por ele), `status.rs` (relogio/bateria/rede), `usage.rs` (uso do Claude/Codex), `waiting.rs` (aviso "precisa de voce").
+  `overflow.rs`, `tray.rs` (host da bandeja; o repasse dos ícones ao Explorer roda numa thread à parte, para a barra não esperar por ele; arrastar um ícone até a seta dos ocultos, que vira lixeira, chama `close_app` e pede ao app que feche, sem matar o processo), `status.rs` (relogio/bateria/rede), `usage.rs` (uso do Claude/Codex), `waiting.rs` (aviso "precisa de voce").
 - `launcher.rs` - lancador tipo Spotlight (tecla Windows) com busca de apps, configuracoes, acoes, contas. Busca por apelido de executavel (`alias`): "cmd" acha o Prompt de Comando.
 - `winkey.rs` - tecla Windows sozinha abre o lancador.
 - `stacks.rs` - Downloads e Lixeira no fim do dock.

@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED,
     APPBARDATA, SHAppBarMessage,
@@ -266,6 +266,16 @@ pub(crate) fn reset_shared_d2d() {
     D2D.with_borrow_mut(|slot| *slot = None);
 }
 
+/// Botão esquerdo apertado num ícone da bandeja. Passando de poucos pixels vira arrasto (`active`);
+/// soltar sobre a seta dos ocultos pede ao app do ícone que feche.
+#[derive(Clone, Copy)]
+struct Drag {
+    idx: usize,
+    start: f32,
+    x: f32,
+    active: bool,
+}
+
 struct Bar {
     hwnd: HWND,
     /// Janela atrás que só fornece o desfoque (vidro).
@@ -288,6 +298,8 @@ struct Bar {
     tray: Vec<TrayEntry>,
     items: Vec<Item>,
     hot: Option<Kind>,
+    /// Ícone da bandeja sendo arrastado para a lixeira (a seta dos ocultos vira lixeira).
+    drag: Option<Drag>,
     tracking: bool,
     /// App em tela cheia: a barra sai da frente.
     fullscreen: bool,
@@ -396,6 +408,7 @@ impl Bar {
                 tray: Vec::new(),
                 items: Vec::new(),
                 hot: None,
+                drag: None,
                 tracking: false,
                 fullscreen: false,
                 app_color: None,
@@ -919,6 +932,34 @@ impl Bar {
                 pm.draw_pixmap(x, y, icon.as_ref(), &PixmapPaint::default(), id, None);
             }
         }
+        // Arrastando um ícone da bandeja: a seta dos ocultos vira lixeira (acende sob o cursor)
+        // e o ícone acompanha o mouse.
+        if let Some(d) = self.drag.filter(|d| d.active)
+            && let Some(over) = self.items.iter().find(|i| i.kind == Kind::Overflow)
+        {
+            let hot = d.x >= over.l && d.x < over.r;
+            let m = 2.0 * s;
+            if let Some(p) = rounded_rect(over.l, m, over.r - over.l, h - 1.0 - 2.0 * m, 5.0 * s) {
+                pm.fill_path(&p, &solid([214, 52, 52, if hot { 245 } else { 170 }]), FillRule::Winding, id, None);
+            }
+            let (cx, cy) = ((over.l + over.r) / 2.0, (h - 1.0) / 2.0);
+            let white = solid([255, 255, 255, 240]);
+            for (x, y, w, hh, r) in [
+                (cx - 5.0 * s, cy - 4.8 * s, 10.0 * s, 1.7 * s, 0.8 * s), // tampa
+                (cx - 2.0 * s, cy - 6.6 * s, 4.0 * s, 1.8 * s, 0.8 * s), // alça
+                (cx - 4.0 * s, cy - 2.6 * s, 8.0 * s, 8.6 * s, 1.6 * s), // corpo
+            ] {
+                if let Some(p) = rounded_rect(x, y, w, hh, r) {
+                    pm.fill_path(&p, &white, FillRule::Winding, id, None);
+                }
+            }
+            if let Some(icon) = self.tray.get(d.idx).map(|e| &e.icon) {
+                let x = (d.x - icon.width() as f32 / 2.0).round() as i32;
+                let y = ((h - 1.0 - icon.height() as f32) / 2.0).round() as i32;
+                let paint = PixmapPaint { opacity: 0.9, ..PixmapPaint::default() };
+                pm.draw_pixmap(x, y, icon.as_ref(), &paint, id, None);
+            }
+        }
         // Música: retângulo arredondado de fundo e a capa com cantos arredondados.
         for (i, it) in self.items.iter().enumerate() {
             if it.kind != Kind::Music {
@@ -1008,7 +1049,12 @@ impl Bar {
                 }
                 let Ok(brush) = target.CreateSolidColorBrush(&color, None) else { return false };
                 target.BeginDraw();
+                let dragging = self.drag.is_some_and(|d| d.active);
                 for (it, &il) in self.items.iter().zip(&item_light) {
+                    // A seta dos ocultos some enquanto é lixeira.
+                    if dragging && it.kind == Kind::Overflow {
+                        continue;
+                    }
                     let tinted = it.kind == Kind::Music && MUSIC.with_borrow(|mv| mv.as_ref().is_some_and(|v| v.colors.is_some()));
                     let asking = matches!(it.kind, Kind::Usage(p) if attn_ease(p) > 0.5);
                     let c = if tinted || asking {
@@ -1613,7 +1659,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let main = hwnd == MAIN.get();
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONDOWN => {
+                with_bar(hwnd, |b| {
+                    let x = mouse_x(lp);
+                    if let Some(Kind::Tray(idx)) = b.hit(x) {
+                        b.drag = Some(Drag { idx, start: x, x, active: false });
+                        SetCapture(hwnd);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                // Perdeu o mouse no meio do arrasto (Alt+Tab, outra janela): cancela.
+                with_bar(hwnd, |b| {
+                    if b.drag.take().is_some_and(|d| d.active) {
+                        b.redraw();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
+                let dragging = with_bar(hwnd, |b| {
+                    let scale = b.scale;
+                    let Some(d) = b.drag.as_mut() else { return false };
+                    d.x = mouse_x(lp);
+                    if !d.active && (d.x - d.start).abs() > 6.0 * scale {
+                        d.active = true;
+                    }
+                    if d.active {
+                        b.hot = None;
+                        b.redraw();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+                if dragging {
+                    return LRESULT(0);
+                }
                 with_bar(hwnd, |b| {
                     if !b.tracking {
                         b.tracking = true;
@@ -1646,6 +1728,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                // Fim de arrasto: soltou sobre a lixeira, pede ao app para fechar; soltou fora, cancela.
+                // Botão apertado e solto no mesmo lugar não é arrasto: segue como clique.
+                let dropped = with_bar(hwnd, |b| b.drag.take().map(|d| (d, d.active.then(|| b.hit(mouse_x(lp))).flatten()))).flatten();
+                if let Some((d, over)) = dropped {
+                    let _ = ReleaseCapture();
+                    if d.active {
+                        with_bar(hwnd, |b| b.redraw());
+                        if over == Some(Kind::Overflow) {
+                            crate::tray::close_app(d.idx);
+                        }
+                        return LRESULT(0);
+                    }
+                }
                 let hit = with_bar(hwnd, |b| b.hit(mouse_x(lp)).map(|k| (k, b.item_rect(k)))).flatten();
                 // Atraso entre o clique e a barra tratar a mensagem (fila ocupada = clique lento).
                 let lag = windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(GetMessageTime() as u32);
