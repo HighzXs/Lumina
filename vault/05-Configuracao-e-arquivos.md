@@ -34,6 +34,6 @@ e as configs para `%APPDATA%\Lumina`.
 
 ## Aviso "Preciso da sua atencao" (fora do %APPDATA%)
 `~/.claude/lumina_attention/<session_id>` e `~/.codex/lumina_attention/<session_id>`: um arquivo por sessao esperando o
-usuario. Os ganchos (`hooks/attention.js`, veja `hooks/README.md`) criam e apagam; o clique no aviso apaga todos;
+usuario; o conteudo e `need` (pergunta/permissao: barra diz "Preciso da sua atencao" e toca o sino `Notification.Default`) ou `done` (terminou: "Terminei", sem som). Os ganchos (`hooks/attention.js`, veja `hooks/README.md`) criam e apagam; o clique no aviso apaga todos;
 arquivo com mais de 12 h e ignorado e removido. Nao pode ficar no %APPDATA%: Claude e Codex sao pacotes MSIX e o que
 gravam la vai para uma copia privada.

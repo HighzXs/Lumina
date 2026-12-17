@@ -96,6 +96,8 @@ const TIMER_ATTN: usize = 9;
 const ATTN_MS: f32 = 320.0;
 /// Texto do aviso e cor do Claude (laranja da marca).
 const ATTN_TEXT: &str = "Preciso da sua atenção";
+/// Texto quando a sessão só terminou o trabalho (sem som).
+const ATTN_DONE_TEXT: &str = "Terminei";
 const CLAUDE_ORANGE: [u8; 3] = [217, 119, 87];
 const CODEX_GREEN: [u8; 3] = [16, 143, 112];
 const ASKERS: [(Module, Provider); 2] = [(Module::Claude, Provider::Claude), (Module::Codex, Provider::Codex)];
@@ -150,6 +152,8 @@ thread_local! {
     /// da animação 0..1 (com o instante do último tique).
     static ATTN_ON: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
     static ATTN_T: Cell<[f32; 2]> = const { Cell::new([0.0; 2]) };
+    /// O pedido é de precisar do usuário (pergunta ou permissão), não só "terminei".
+    static ATTN_NEED: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
     static ATTN_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Mini player: desde quando o mouse está no bloco, se já abriu por este hover (só abre de
     /// novo depois de o mouse sair), desde quando o mouse está fora dos dois, e tiques.
@@ -730,8 +734,9 @@ impl Bar {
                 }
                 // Aviso: o bloco cresce e escreve o pedido (o texto aparece no fim do crescimento).
                 let k = attn_ease(p);
+                let say = if ATTN_NEED.get()[p.idx()] { ATTN_TEXT } else { ATTN_DONE_TEXT };
                 if k > 0.0
-                    && let Some(t) = self.text_layout(&ATTN_TEXT.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 400.0)
+                    && let Some(t) = self.text_layout(&say.encode_utf16().collect::<Vec<_>>(), &self.text_fmt, 400.0)
                 {
                     let tw = Self::text_width(&t) + 8.0 * s;
                     text.push((t, lx + 8.0 * s, (k * k).min(1.0)));
@@ -1234,14 +1239,35 @@ fn attn_ease(p: Provider) -> f32 {
 
 /// Alguma sessão do Claude ou do Codex espera o usuário? (Veja `waiting`.) Se mudou, anima.
 fn update_attention() {
-    let mut on = [false; 2];
+    let (mut on, mut need) = ([false; 2], ATTN_NEED.get());
+    let mut chime = false;
     for (m, p) in ASKERS {
-        on[p.idx()] = config::module_on(m) && crate::waiting::waiting(p);
+        let wait = config::module_on(m).then(|| crate::waiting::waiting(p)).flatten();
+        on[p.idx()] = wait.is_some();
+        // O texto só muda enquanto há pedido (na saída ele fica como estava).
+        if let Some(w) = wait {
+            let n = w == crate::waiting::Wait::Need;
+            // Sino quando passa a precisar do usuário (não ao terminar, nem de novo a cada leitura).
+            chime |= n && !(need[p.idx()] && ATTN_ON.get()[p.idx()]);
+            need[p.idx()] = n;
+        }
+    }
+    ATTN_NEED.set(need);
+    if chime {
+        chime_bell();
     }
     if on != ATTN_ON.get() {
         ATTN_ON.set(on);
         ATTN_LAST.set(Some(Instant::now()));
         unsafe { SetTimer(Some(MAIN.get()), TIMER_ATTN, 16, None) };
+    }
+}
+
+/// Sino curto do Windows (o som de notificação escolhido pelo usuário), sem travar a barra.
+fn chime_bell() {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    unsafe {
+        let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
     }
 }
 
