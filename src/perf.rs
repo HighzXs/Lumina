@@ -17,8 +17,7 @@ use windows::Win32::System::Performance::{
 };
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::panel::{self, Event, PanelContent, Widget};
@@ -150,7 +149,7 @@ impl PanelContent for PerfPanel {
 
     fn event(&mut self, ev: Event) -> bool {
         if let Event::Click(TASKMGR) = ev {
-            unsafe { ShellExecuteW(None, w!("open"), w!("taskmgr.exe"), None, None, SW_SHOWNORMAL) };
+            crate::elevate::open("taskmgr.exe", "");
             panel::close();
         }
         false

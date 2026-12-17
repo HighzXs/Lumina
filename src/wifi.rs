@@ -11,9 +11,8 @@ use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
-use windows::core::{GUID, HSTRING, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::core::{GUID, HSTRING, PCWSTR};
 
 use crate::panel::{self, Event, PanelContent, Widget, glyph};
 use crate::status::{self, Net};
@@ -610,7 +609,7 @@ impl PanelContent for WifiPanel {
                 true
             }
             Event::Click(SETTINGS) => {
-                unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:network"), None, None, SW_SHOWNORMAL) };
+                crate::elevate::open("ms-settings:network", "");
                 panel::close();
                 false
             }

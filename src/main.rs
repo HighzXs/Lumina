@@ -5,6 +5,7 @@ mod apps;
 mod attention;
 mod colordb;
 mod config;
+mod elevate;
 mod gamemode;
 mod control;
 mod drag;
@@ -1542,7 +1543,7 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
         let Some((key, source, pinned, windows, _)) = target else { return };
         match cmd {
             MENU_NEW => {
-                ShellExecuteW(None, w!("open"), &HSTRING::from(&source), None, None, SW_SHOWNORMAL);
+                elevate::open(&source, "");
                 return;
             }
             MENU_ADMIN => {
@@ -1550,8 +1551,7 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
                 return;
             }
             MENU_LOCATION => {
-                let args = HSTRING::from(format!("/select,\"{source}\""));
-                ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, None, SW_SHOWNORMAL);
+                elevate::open("explorer.exe", &format!("/select,\"{source}\""));
                 return;
             }
             MENU_MORE => {
@@ -1981,6 +1981,7 @@ fn main() -> windows::core::Result<()> {
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         gamemode::register_messages();
+        elevate::allow_messages(&[WM_DOCK_APPBAR]);
         guard::spawn();
         // Uma vez só: os fixados da barra do Windows entram no dock antes de ela sumir.
         if !config::pins_imported() {

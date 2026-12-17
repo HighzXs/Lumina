@@ -712,12 +712,13 @@ impl Launcher {
         if admin && !matches!(h.target, Target::App(_)) {
             return;
         }
-        let open = |target: &str| unsafe {
-            ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
-        };
-        let open_app = |target: &str| unsafe {
-            let verb = if admin { w!("runas") } else { w!("open") };
-            ShellExecuteW(None, verb, &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+        let open = |target: &str| crate::elevate::open(target, "");
+        let open_app = |target: &str| {
+            if admin {
+                unsafe { ShellExecuteW(None, w!("runas"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+            } else {
+                open(target);
+            }
         };
         let target = h.target.clone();
         let query = self.query.trim().to_string();

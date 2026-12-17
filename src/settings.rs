@@ -28,7 +28,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_LEFT, VK_RETURN,
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, w};
 
@@ -501,8 +500,8 @@ fn run(act: Act) {
             animcfg::set_effect(e);
             crate::minimize::config_changed();
         }
-        Act::Link => unsafe {
-            ShellExecuteW(None, w!("open"), &HSTRING::from(URL), None, None, SW_SHOWNORMAL);
+        Act::Link => {
+            crate::elevate::open(URL, "");
         },
         Act::Update => match crate::update::status() {
             crate::update::Status::Available(_) => crate::update::install(),

@@ -24,9 +24,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::core::{PCWSTR, w};
 
 use crate::i18n::tr;
 use crate::panel::{self, Event, PanelContent, Widget};
@@ -794,8 +793,7 @@ impl PanelContent for UsagePanel {
 
     fn event(&mut self, ev: Event) -> bool {
         if let Event::Click(OPEN_USAGE) = ev {
-            let url = HSTRING::from(self.0.usage_url());
-            unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) };
+            crate::elevate::open(&self.0.usage_url(), "");
             panel::close();
         }
         false

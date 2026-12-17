@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, ShellExecuteW,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -731,7 +731,7 @@ pub fn activate(source: &str, windows: &[HWND]) {
         if windows.is_empty() {
             // App da Store fixado pelo .exe: abre pelo AppUserModelID, como a barra do Windows.
             let target = store_app_id(source).unwrap_or_else(|| source.to_string());
-            ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+            crate::elevate::open(&target, "");
             return;
         }
         let fg = GetForegroundWindow();

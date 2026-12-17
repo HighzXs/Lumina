@@ -80,9 +80,9 @@ pub fn run(id: u32) {
             RESTART => shutdown(&["/r", "/t", "0"]),
             SHUTDOWN => shutdown(&["/s", "/t", "0"]),
             SETTINGS => {
-                use windows::Win32::UI::Shell::ShellExecuteW;
-                use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-                ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-settings:powersleep"), None, None, SW_SHOWNORMAL);
+                
+                
+                crate::elevate::open("ms-settings:powersleep", "");
             }
             _ => {}
         }

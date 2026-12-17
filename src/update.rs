@@ -13,8 +13,7 @@ use serde_json::Value;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config;
@@ -238,10 +237,7 @@ pub fn relaunch(main: HWND) {
 
 /// Falhou: abre a página do último release para baixar à mão.
 pub fn open_release_page() {
-    let url = HSTRING::from(format!("https://github.com/{REPO}/releases/latest"));
-    unsafe {
-        ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL);
-    }
+    crate::elevate::open(&format!("https://github.com/{REPO}/releases/latest"), "");
 }
 
 #[cfg(test)]

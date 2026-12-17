@@ -17,9 +17,8 @@ use windows::Win32::Devices::Bluetooth::{
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
-use windows::core::{GUID, HSTRING, w};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::core::{GUID, HSTRING};
 
 use crate::panel::{self, Event, PanelContent, Widget, glyph};
 
@@ -407,9 +406,7 @@ impl PanelContent for BluetoothPanel {
                 true
             }
             Event::Click(SETTINGS) => {
-                unsafe {
-                    ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), None, None, SW_SHOWNORMAL);
-                }
+                crate::elevate::open("ms-settings:bluetooth", "");
                 panel::close();
                 false
             }

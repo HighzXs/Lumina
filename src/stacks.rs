@@ -15,13 +15,13 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Downloads, FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, SHCNE_ALLEVENTS, SHCNRF_InterruptLevel,
     SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHChangeNotification_Lock, SHChangeNotification_Unlock,
     SHChangeNotifyEntry, SHChangeNotifyRegister, SHEmptyRecycleBinW, SHGetKnownFolderIDList, SHGetKnownFolderPath,
-    SHQUERYRBINFO, SHQueryRecycleBinW, ShellExecuteW,
+    SHQUERYRBINFO, SHQueryRecycleBinW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, SetForegroundWindow,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::apps::{App, load_icon};
 use crate::panel::{self, Event, Item, PanelContent, Widget};
@@ -121,15 +121,11 @@ fn downloads_dir() -> Option<PathBuf> {
 }
 
 fn open(target: &str) {
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
-    }
+    crate::elevate::open(target, "");
 }
 
 fn open_trash() {
-    unsafe {
-        ShellExecuteW(None, w!("open"), w!("explorer.exe"), w!("shell:RecycleBinFolder"), None, SW_SHOWNORMAL);
-    }
+    crate::elevate::open("explorer.exe", "shell:RecycleBinFolder");
 }
 
 fn open_downloads() {
