@@ -1090,7 +1090,9 @@ impl Bar {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let pos = POINT { x: self.rect.left, y: self.rect.top };
-            let _ = UpdateLayeredWindow(
+            // Falha aqui deixa a barra presa no quadro antigo (ou preta): registra uma vez.
+            static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let shown = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&pos),
@@ -1101,6 +1103,11 @@ impl Bar {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            if let Err(e) = shown
+                && !FAILED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                crate::log::line(&format!("barra: não consegui desenhar ({e})"));
+            }
         }
     }
 
