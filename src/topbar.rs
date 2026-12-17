@@ -303,6 +303,9 @@ struct Bar {
     tracking: bool,
     /// App em tela cheia: a barra sai da frente.
     fullscreen: bool,
+    /// O sistema avisou de um app em tela cheia neste monitor. Ele pode continuar aberto atrás de
+    /// outra janela, e aí a barra volta (ver `follow_fullscreen`).
+    fs_app: bool,
     clock: String,
     /// Cor do app maximizado logo abaixo (RGB); None = vidro normal.
     app_color: Option<[u8; 3]>,
@@ -411,6 +414,7 @@ impl Bar {
                 drag: None,
                 tracking: false,
                 fullscreen: false,
+                fs_app: false,
                 app_color: None,
                 wall: Vec::new(),
                 wall_since: None,
@@ -542,6 +546,26 @@ impl Bar {
             fx.placed();
         }
         self.redraw();
+    }
+
+    /// Com um app em tela cheia aberto, a barra só some enquanto a janela em foco neste monitor
+    /// cobre o monitor inteiro: um jogo atrás de um app maximizado não deixa a barra sumida.
+    fn follow_fullscreen(&mut self) {
+        if !self.fs_app {
+            return;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != self.hmon {
+                return;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(fg, &mut r).is_err() {
+                return;
+            }
+            let m = self.monitor;
+            self.set_fullscreen(r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom);
+        }
     }
 
     fn set_fullscreen(&mut self, on: bool) {
@@ -1836,6 +1860,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TIMER_KEYBOARD => {
                         update_keyboard();
                         update_attention();
+                        for_bars(|b| b.follow_fullscreen());
                     }
                     TIMER_ATTN => attention_tick(),
                     TIMER_MUSIC => music_tick(hwnd),
@@ -1897,10 +1922,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // O aviso pode vir para todas as AppBars: só esconde a do monitor em tela cheia.
                     ABN_FULLSCREENAPP if lp.0 != 0 => {
                         if MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) == b.hmon {
+                            b.fs_app = true;
                             b.set_fullscreen(true);
                         }
                     }
-                    ABN_FULLSCREENAPP => b.set_fullscreen(false),
+                    ABN_FULLSCREENAPP => {
+                        b.fs_app = false;
+                        b.set_fullscreen(false);
+                    }
                     _ => {}
                 });
                 LRESULT(0)
