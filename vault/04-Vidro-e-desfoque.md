@@ -18,6 +18,13 @@ A transparencia do Windows e opcional: o dono nao quer que o app peca para ligar
 fica por cima e desenha so a tinta. Com `EnableTransparency=0` o Windows entregaria um fundo solido escuro,
 por isso o modo vira `Still`.
 
+## Vidro na animacao do dock (`main.rs` `update_glass`, `glass_window`)
+O vidro e uma janela separada (`LuminaGlass`) atras do desenho. No zoom do mouse a caixa muda a cada quadro;
+mover a janela junto custava 1,5-3 ms por quadro (medido) e chegava a tela um quadro atras do desenho. Agora,
+animando, a janela so cresce com folga (`icon_size` dos lados, metade em cima/baixo; 1-2 vezes por hover) e
+cada quadro muda so o recorte (`Glass::clip`: `Offset` + `Size` da geometria): 0,01 ms. Parado, volta ao
+tamanho exato da caixa (cliques ao lado do dock passam para o que esta atras).
+
 ## Vidro parado (`Still`, `still.rs`)
 O plano de fundo de cada monitor (`IDesktopWallpaper`, decodificado e encaixado com WIC em 1/4 do tamanho) e
 borrado uma vez e usado como pincel; a janela so desloca o pincel (`Offset` = origem da foto - janela).

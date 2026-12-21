@@ -136,6 +136,8 @@ struct Dock {
     scale: f32,
     /// Último retângulo aplicado ao vidro (com o deslocamento vertical), para não repetir.
     glass_rect: Option<(i32, i32, i32, i32)>,
+    /// Janela do vidro na tela (x, y, largura, altura): na animação pode ser maior que a caixa.
+    glass_win: Option<(i32, i32, i32, i32)>,
     glass_fx: Option<glass::Glass>,
     m: Metrics,
     theme: Theme,
@@ -214,6 +216,7 @@ impl Dock {
                 primary,
                 scale,
                 glass_rect: None,
+                glass_win: None,
                 glass_fx: glass::Glass::new(glass, m.radius).ok(),
                 apps: apps::load_pinned(icon_size),
                 stacks: stacks::Stacks::new(icon_size),
@@ -524,36 +527,55 @@ impl Dock {
     }
 
     /// Move a janela de vidro para trás do fundo do dock.
+    ///
+    /// Na animação (zoom do mouse, subir/descer) a caixa muda a cada quadro. Mover a janela do vidro
+    /// junto custava 1,5-3 ms por quadro na thread do dock e chegava à tela um quadro atrás do
+    /// desenho. Então, animando, a janela só cresce (com folga, poucas vezes) e cada quadro muda só
+    /// o recorte arredondado, que é da Composition. Parado, ela volta ao tamanho exato da caixa
+    /// (ao lado do dock os cliques passam para o que está atrás).
     fn update_glass(&mut self, rect: Option<(i32, i32, i32, i32)>) {
         let off = self.offset();
         let key = rect.map(|(l, t, r, b)| (l, t + off, r, b + off));
-        if key == self.glass_rect {
+        let fresh = self.glass_rect.is_none();
+        let exact = key.map(|(l, t, r, b)| (self.pos.x + l, self.pos.y + t, r - l, b - t));
+        if !fresh && key == self.glass_rect && (self.animating || self.glass_win == exact) {
             return;
         }
         self.glass_rect = key;
-        let Some((l, t, r, b)) = rect else {
+        let Some(boxed) = exact else {
+            self.glass_win = None;
             unsafe {
                 let _ = ShowWindow(self.glass, SW_HIDE);
             }
             return;
         };
-        let (w, h) = (r - l, b - t);
+        let win = match self.glass_win {
+            Some(win) if self.animating && !fresh => {
+                let room = (self.icon_size, self.icon_size / 2);
+                let span = (self.pos.x, self.pos.x + self.pixmap.width() as i32);
+                glass_window(win, boxed, room, span)
+            }
+            _ => boxed,
+        };
         if let Some(fx) = &self.glass_fx {
-            fx.resize(w as f32, h as f32);
+            fx.clip((boxed.0 - win.0) as f32, (boxed.1 - win.1) as f32, boxed.2 as f32, boxed.3 as f32);
         }
-        unsafe {
-            let _ = SetWindowPos(
-                self.glass,
-                None,
-                self.pos.x + l,
-                self.pos.y + t + off,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
-            );
-        }
-        if let Some(fx) = &self.glass_fx {
-            fx.placed();
+        if fresh || self.glass_win != Some(win) {
+            self.glass_win = Some(win);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.glass,
+                    None,
+                    win.0,
+                    win.1,
+                    win.2,
+                    win.3,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            if let Some(fx) = &self.glass_fx {
+                fx.placed();
+            }
         }
     }
 
@@ -889,6 +911,33 @@ fn covers_monitor(r: RECT, monitor: RECT, zoomed: bool) -> bool {
 }
 
 #[cfg(test)]
+mod glass_window_tests {
+    use super::glass_window;
+
+    #[test]
+    fn zoom_cresce_a_janela_poucas_vezes() {
+        // Caixa de 600 px crescendo 8 px por quadro (4 de cada lado), folga de 96 px.
+        let mut win = (660, 1000, 600, 70);
+        let mut moves = 0;
+        for i in 1..=30 {
+            let boxed = (660 - 4 * i, 1000, 600 + 8 * i, 70);
+            let next = glass_window(win, boxed, (96, 48), (0, 1920));
+            assert!(next.0 <= boxed.0 && next.0 + next.2 >= boxed.0 + boxed.2, "a caixa cabe");
+            moves += (next != win) as i32;
+            win = next;
+        }
+        assert!(moves <= 2, "{moves} movimentos em 30 quadros");
+    }
+
+    #[test]
+    fn nao_passa_da_largura_do_dock() {
+        let win = glass_window((100, 1000, 600, 70), (20, 1000, 700, 70), (96, 48), (0, 1920));
+        assert_eq!(win.0, 0);
+        assert!(win.0 + win.2 <= 1920);
+    }
+}
+
+#[cfg(test)]
 mod fullscreen_tests {
     use super::*;
 
@@ -1099,6 +1148,21 @@ fn with_dock<R>(hwnd: HWND, f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
         let mut docks = docks.try_borrow_mut().ok()?;
         docks.iter_mut().find(|dock| dock.hwnd == hwnd).map(f)
     })
+}
+
+/// Janela do vidro na animação: a atual se a caixa cabe nela; senão cresce até cobrir a caixa com
+/// folga (`room`: horizontal, vertical), sem passar de `span` na horizontal (a largura do dock).
+fn glass_window(win: (i32, i32, i32, i32), boxed: (i32, i32, i32, i32), room: (i32, i32), span: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (wx, wy, ww, wh) = win;
+    let (bx, by, bw, bh) = boxed;
+    if bx >= wx && by >= wy && bx + bw <= wx + ww && by + bh <= wy + wh {
+        return win;
+    }
+    let x0 = (bx - room.0).min(wx).max(span.0).min(bx);
+    let x1 = (bx + bw + room.0).max(wx + ww).min(span.1).max(bx + bw);
+    let y0 = (by - room.1).min(wy);
+    let y1 = (by + bh + room.1).max(wy + wh);
+    (x0, y0, x1 - x0, y1 - y0)
 }
 
 fn with_docks(mut f: impl FnMut(&mut Dock)) {

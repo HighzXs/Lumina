@@ -178,6 +178,12 @@ impl Glass {
         let _ = self.shape.SetSize(Vector2 { X: w, Y: h });
     }
 
+    /// Recorte dentro da janela (o dock na animação: a janela é maior que a caixa).
+    pub fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
+        let _ = self.shape.SetOffset(Vector2 { X: x, Y: y });
+        let _ = self.shape.SetSize(Vector2 { X: w, Y: h });
+    }
+
     /// Este vidro nunca aparece desfocado (fica com opacidade 0): não gasta foto nem imagem.
     pub fn set_idle(&self) {
         self.idle.set(true);
