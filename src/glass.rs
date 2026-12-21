@@ -109,9 +109,33 @@ struct Own {
     last: Option<Instant>,
     /// Retângulo da tela da última foto (a próxima só sai se a janela mudou de lugar ou tamanho).
     rect: Option<(i32, i32, i32, i32)>,
+    /// Canto da foto ao vivo na tela (para acompanhar a janela até a próxima ficar pronta).
+    live_at: Option<(i32, i32)>,
 }
 
-pub struct Glass {
+/// Vidro de uma janela. Os dados ficam num `Rc` para a foto ao vivo, tirada numa thread à parte,
+/// achar o vidro de volta quando fica pronta ([`flush`]).
+pub struct Glass(std::rc::Rc<Inner>);
+
+impl std::ops::Deref for Glass {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+thread_local! {
+    /// Vidros desta thread (as fotos ao vivo prontas são aplicadas na thread de cada um).
+    static GLASSES: RefCell<Vec<std::rc::Weak<Inner>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Foto ao vivo em andamento numa thread à parte: `None` = ainda fazendo, `Some(None)` = falhou.
+type Job = std::sync::Arc<std::sync::Mutex<Option<Option<Capture>>>>;
+
+/// Timer no vidro enquanto a foto ao vivo está sendo feita (vê se ficou pronta).
+const LIVE_TIMER: usize = 0x4C56;
+
+pub struct Inner {
     hwnd: HWND,
     _target: DesktopWindowTarget,
     compositor: Compositor,
@@ -120,6 +144,26 @@ pub struct Glass {
     own: RefCell<Own>,
     /// Vidro sem desfoque visível (a topbar): nunca fotografa nem envia imagem.
     idle: Cell<bool>,
+    /// Foto ao vivo sendo feita, e se pediram outra enquanto isso.
+    job: Job,
+    busy: Cell<bool>,
+    again: Cell<bool>,
+}
+
+/// Aplica as fotos ao vivo que ficaram prontas nos vidros desta thread.
+fn flush() {
+    let all: Vec<_> = GLASSES.with_borrow(|g| g.iter().filter_map(std::rc::Weak::upgrade).collect());
+    for g in all {
+        g.apply_live();
+    }
+}
+
+unsafe extern "system" fn live_tick(hwnd: HWND, _: u32, id: usize, _: u32) {
+    flush();
+    let busy = GLASSES.with_borrow(|g| g.iter().filter_map(std::rc::Weak::upgrade).any(|g| g.hwnd == hwnd && g.busy.get()));
+    if !busy {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), id) };
+    }
 }
 
 impl Glass {
@@ -157,7 +201,7 @@ impl Glass {
             visual.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
             target.SetRoot(&visual)?;
 
-            Ok(Self {
+            let inner = std::rc::Rc::new(Inner {
                 hwnd,
                 _target: target,
                 compositor,
@@ -165,10 +209,20 @@ impl Glass {
                 shape,
                 own: RefCell::new(Own::default()),
                 idle: Cell::new(false),
-            })
+                job: Default::default(),
+                busy: Cell::new(false),
+                again: Cell::new(false),
+            });
+            GLASSES.with_borrow_mut(|g| {
+                g.retain(|w| w.strong_count() > 0);
+                g.push(std::rc::Rc::downgrade(&inner));
+            });
+            Ok(Glass(inner))
         }
     }
+}
 
+impl Inner {
     /// Arredondamento dos cantos (o modo barra de tarefas usa 0).
     pub fn set_radius(&self, radius: f32) {
         let _ = self.shape.SetCornerRadius(Vector2 { X: radius, Y: radius });
@@ -226,6 +280,9 @@ impl Glass {
                 let st = self.own.borrow();
                 let same = st.shown == Some(Mode::Live) && st.rect == Some((r.left, r.top, r.right, r.bottom));
                 drop(st);
+                if !same {
+                    self.place_live(&r);
+                }
                 if resample || !same {
                     self.refresh_live(false);
                 }
@@ -305,20 +362,69 @@ impl Glass {
 
     /// Tira uma foto do que está atrás da janela (sem as janelas do dock), desfoca e usa de fundo.
     /// Chamar depois de a janela de vidro já estar no lugar. `force`: sem o limite de frequência.
+    ///
+    /// A foto (ler a tela espera o compositor: ~20 ms) e o desfoque rodam numa thread à parte; na
+    /// thread do dock isso travava um quadro inteiro a cada movimento do vidro.
     fn refresh_live(&self, force: bool) {
         let mut st = self.own.borrow_mut();
-        let st = &mut *st;
         if !force && st.last.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) {
             return;
         }
-        st.last = Some(Instant::now());
+        if self.busy.get() {
+            self.again.set(true);
+            return;
+        }
         let mut r = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
             return;
         }
+        st.last = Some(Instant::now());
         st.rect = Some((r.left, r.top, r.right, r.bottom));
+        drop(st);
         exclude_own_windows();
-        let Some(shot) = capture_blur(r) else { return };
+        self.busy.set(true);
+        let job = self.job.clone();
+        std::thread::spawn(move || {
+            let shot = capture_blur(r);
+            if let Ok(mut j) = job.lock() {
+                *j = Some(shot);
+            }
+        });
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, 4, Some(live_tick));
+        }
+    }
+
+    /// A foto ao vivo ficou pronta: manda para a Composition e põe no lugar.
+    fn apply_live(&self) {
+        let Some(shot) = self.job.lock().ok().and_then(|mut j| j.take()) else { return };
+        self.busy.set(false);
+        if let Some(shot) = shot
+            && mode() == Mode::Live
+            && !self.idle.get()
+        {
+            self.show_live(&shot);
+        }
+        if self.again.replace(false) {
+            self.refresh_live(true);
+        }
+    }
+
+    /// A janela andou: a foto ao vivo atual vai junto (fica presa à tela) até sair a próxima.
+    fn place_live(&self, r: &RECT) {
+        let st = self.own.borrow();
+        if let (Some((x, y)), Some(b), Some(Mode::Live)) = (st.live_at, &st.live.brush, st.shown) {
+            let _ = b.SetOffset(Vector2 { X: (x - r.left) as f32, Y: (y - r.top) as f32 });
+        }
+    }
+
+    fn show_live(&self, shot: &Capture) {
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
+            return;
+        }
+        let mut st = self.own.borrow_mut();
+        let st = &mut *st;
         let Some(graphics) = self.graphics(&mut st.graphics) else { return };
         let dims = st.live.dims;
         if self.upload(&graphics, &mut st.live, &shot.px, shot.w, shot.h).is_none() {
@@ -326,12 +432,14 @@ impl Glass {
         }
         if let Some(b) = &st.live.brush {
             // Presa à grade da tela (como o vidro parado): o que não se mexe atrás do dock sai
-            // igual em toda foto, e a animação não faz o fundo tremer.
+            // igual em toda foto, e a animação não faz o fundo tremer. A posição é a da janela
+            // agora (ela pode ter andado enquanto a foto era feita).
             let _ = b.SetStretch(CompositionStretch::None);
             let _ = b.SetHorizontalAlignmentRatio(0.0);
             let _ = b.SetVerticalAlignmentRatio(0.0);
             let _ = b.SetScale(Vector2 { X: DOWN as f32, Y: DOWN as f32 });
             let _ = b.SetOffset(Vector2 { X: (shot.x - r.left) as f32, Y: (shot.y - r.top) as f32 });
+            st.live_at = Some((shot.x, shot.y));
             if st.shown != Some(Mode::Live) || dims != (shot.w, shot.h) {
                 let _ = self.visual.SetBrush(b);
                 st.shown = Some(Mode::Live);

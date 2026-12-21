@@ -50,6 +50,8 @@ struct State {
     surface: Option<Surface>,
     pos: POINT,
     visible: bool,
+    /// A imagem mudou e ainda não foi enviada à janela.
+    fresh: bool,
 }
 
 thread_local! {
@@ -106,7 +108,7 @@ fn ensure() -> Option<HWND> {
         .ok()?;
         let fx = crate::glass::Glass::new(glass, RADIUS).ok();
         ST.with_borrow_mut(|s| {
-            *s = Some(State { hwnd, glass, fx, drawn: None, surface: None, pos: POINT::default(), visible: false })
+            *s = Some(State { hwnd, glass, fx, drawn: None, surface: None, pos: POINT::default(), visible: false, fresh: false })
         });
         Some(hwnd)
     }
@@ -135,7 +137,7 @@ pub fn show(text: &str, anchor: POINT, scale: f32, light: bool) {
             }
             s.surface = surface;
             s.drawn = Some(key);
-            s.visible = false; // força o UpdateLayeredWindow com a superfície nova
+            s.fresh = true;
         });
     }
 
@@ -152,15 +154,44 @@ pub fn show(text: &str, anchor: POINT, scale: f32, light: bool) {
         x = x.clamp(m.left + 4, (m.right - sf.w - 4).max(m.left + 4));
         let y = (anchor.y - (GAP * scale).round() as i32 - sf.h).max(m.top);
         let pos = POINT { x, y };
-        if s.visible && pos.x == s.pos.x && pos.y == s.pos.y {
+        if s.visible && !s.fresh && pos.x == s.pos.x && pos.y == s.pos.y {
             return;
         }
         unsafe {
-            let flags = SWP_NOACTIVATE | if s.visible { SWP_NOZORDER } else { SWP_SHOWWINDOW };
-            let _ = SetWindowPos(s.glass, Some(HWND_TOPMOST), x, y, sf.w, sf.box_h, flags);
             if s.visible {
-                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                // Já na tela (o mouse passou para outro ícone, ou o ícone andou com o zoom): só move
+                // e troca a imagem. Esconder e mostrar de novo custava 18-28 ms por troca.
+                let _ = SetWindowPos(s.glass, None, x, y, sf.w, sf.box_h, SWP_NOACTIVATE | SWP_NOZORDER);
+                if let Some(fx) = &s.fx {
+                    if s.fresh {
+                        fx.resize(sf.w as f32, sf.box_h as f32);
+                    }
+                    fx.placed();
+                }
+                if s.fresh {
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    let size = SIZE { cx: sf.w, cy: sf.h };
+                    let _ = UpdateLayeredWindow(
+                        hwnd,
+                        None,
+                        Some(&pos),
+                        Some(&size),
+                        Some(sf.memdc),
+                        Some(&POINT::default()),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    );
+                } else {
+                    let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                }
             } else {
+                let _ = SetWindowPos(s.glass, Some(HWND_TOPMOST), x, y, sf.w, sf.box_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 if let Some(fx) = &s.fx {
                     // O que está atrás mudou desde a última vez: re-amostra o desfoque.
                     fx.resize(sf.w as f32, sf.box_h as f32);
@@ -189,6 +220,7 @@ pub fn show(text: &str, anchor: POINT, scale: f32, light: bool) {
         }
         s.pos = pos;
         s.visible = true;
+        s.fresh = false;
     });
 }
 

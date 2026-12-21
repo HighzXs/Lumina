@@ -803,16 +803,22 @@ impl Dock {
 
     /// Mostra, move ou esconde o balão com o nome do ícone sob o mouse.
     fn update_tip(&self) {
-        let item = (self.tip && self.target > 0.0 && self.slide < 0.01 && !self.drag.busy())
-            .then(|| self.hit(self.mx_target))
-            .flatten()
-            .filter(|_| !preview::is_open() && !MENU_OPEN.load(Ordering::Relaxed));
+        let active = self.tip
+            && self.target > 0.0
+            && self.slide < 0.01
+            && !self.drag.busy()
+            && !preview::is_open()
+            && !MENU_OPEN.load(Ordering::Relaxed);
+        let item = active.then(|| self.hit(self.mx_target)).flatten();
         let shown = item.and_then(|i| {
             let source = self.apps.get(i).or_else(|| self.stack_items().get(i - self.apps.len()))?.source.clone();
             Some((apps::display_name(&source), self.menu_anchor(i)?))
         });
         match shown {
             Some((name, anchor)) => tooltip::show(&name, anchor, self.scale, self.theme.light),
+            // Entre dois ícones (ou num separador) a dica anterior fica: sumir e voltar a cada
+            // vão fazia a dica piscar e custava um quadro inteiro.
+            None if active => {}
             None => tooltip::hide(),
         }
     }
@@ -1725,7 +1731,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     d.drag_move(d.mx_target, mouse_y(lp));
                     d.set_hover(1.0);
                     d.tip = true;
-                    d.update_tip();
+                    // Animando, o quadro já põe a dica no lugar (uma vez por quadro, não por evento).
+                    if !d.animating {
+                        d.update_tip();
+                    }
                     if !d.animating {
                         d.redraw();
                     }

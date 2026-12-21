@@ -41,6 +41,22 @@ presa a grade de 4 px da tela (`snap`) e o pincel e posto como no vidro parado (
 se mexe atras do dock sai igual em toda foto. Antes era `StretchBlt` `COLORONCOLOR` (1 pixel de cada 16, grade
 andando com a janela): o fundo tremia na animacao e texto atras piscava.
 
+## Foto ao vivo fora da thread do dock
+Ler a tela (`BitBlt`) espera o compositor: ~20 ms. Antes isso rodava na thread do dock a cada movimento do
+vidro (dock crescendo, dica andando, dock parando) e derrubava o hover rapido para 42-50 quadros/s. Agora
+`refresh_live` tira a foto e desfoca numa thread a parte; um timer curto no proprio vidro (`LIVE_TIMER`,
+`live_tick` -> `flush`) aplica quando fica pronta. `Glass` virou `Rc<Inner>` com registro por thread
+(`GLASSES`). Enquanto a nova nao chega, a foto atual acompanha a janela (`place_live`). Pedido durante uma
+foto vira `again` (uma so de cada vez).
+
+## Dica do dock (`tooltip.rs`)
+Ja visivel, trocar o texto ou mover so atualiza a imagem/posicao (`fresh`); antes escondia e mostrava de novo
+(18-28 ms por troca). Entre dois icones a dica anterior fica (nao some e volta). No movimento do mouse a dica
+so e posta se o dock nao esta animando (o quadro ja poe).
+
+Medido com o mouse varrendo rapido (`own_blur=1`): 42-50 quadros/s com 25-43 atrasados em ~110 -> 60/s com 3-5
+atrasados em 140.
+
 ## Desfoque (`glass::finish`, vale para `Still` e `Live`)
 Tres passadas de caixa (quase gaussiano) em 16 bits (`FRAC` = 64) e um unico arredondamento final com
 pontilhado Bayer 4x4. Antes cada uma das 6 passadas cortava para baixo em 8 bits: vidro mais escuro e faixas
