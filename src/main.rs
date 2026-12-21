@@ -24,6 +24,7 @@ mod media;
 mod animprof;
 mod minimize;
 mod music;
+mod stall;
 mod panel;
 mod perf;
 mod power;
@@ -1918,6 +1919,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 apply_game();
                 LRESULT(0)
             }
+            apps::WM_ICONS => {
+                for (source, size, icon) in apps::take_icons() {
+                    with_docks(|d| {
+                        if d.icon_size != size {
+                            return;
+                        }
+                        let mut hit = false;
+                        for app in d.apps.iter_mut().filter(|a| a.source == source && a.icon.is_none()) {
+                            app.icon = icon.clone();
+                            hit = true;
+                        }
+                        if hit {
+                            d.redraw();
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
             still::WM_STILL => {
                 with_docks(|d| {
                     if let Some(fx) = &d.glass_fx {
@@ -2118,6 +2137,7 @@ fn main() -> windows::core::Result<()> {
 
         // O que encosta no dock (auto-esconder) e a lista de apps só mudam com estes eventos.
         watch_windows(true);
+        stall::start();
 
         // Parado: espera mensagens. Animando: um quadro por atualização da tela (DwmFlush
         // espera o próximo quadro do compositor), na taxa do monitor (60, 120, 144 Hz...).
@@ -2128,17 +2148,23 @@ fn main() -> windows::core::Result<()> {
                     if msg.message == WM_QUIT {
                         break 'pump;
                     }
+                    let at = stall::begin(msg.message);
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    stall::end(at, msg.message, Some(msg.hwnd));
                 }
+                let at = stall::begin(0);
                 step_docks();
+                stall::end(at, 0, None);
                 minimize::wait_frame();
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }
+                let at = stall::begin(msg.message);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                stall::end(at, msg.message, Some(msg.hwnd));
             }
         }
         teardown();

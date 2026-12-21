@@ -402,6 +402,69 @@ pub fn reload_icons(apps: &mut [App], size: i32) {
     }
 }
 
+/// Ícone pronto (chega ao dock por [`WM_ICONS`]).
+pub const WM_ICONS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 97;
+
+/// Ícones já extraídos dos apps abertos (fonte, tamanho), para quem abre de novo não esperar.
+static ICON_CACHE: std::sync::Mutex<Vec<(String, i32, Pixmap)>> = std::sync::Mutex::new(Vec::new());
+/// Ícones pedidos e ainda não aplicados; e os que ficaram prontos.
+static ICON_PENDING: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
+static ICON_DONE: std::sync::Mutex<Vec<(String, i32, Option<Pixmap>)>> = std::sync::Mutex::new(Vec::new());
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(String, i32)>> = std::sync::OnceLock::new();
+const ICON_CACHE_MAX: usize = 48;
+
+fn cached_icon(source: &str, size: i32) -> Option<Pixmap> {
+    let cache = ICON_CACHE.lock().ok()?;
+    cache.iter().find(|(s, z, _)| s == source && *z == size).map(|(_, _, p)| p.clone())
+}
+
+/// Pede o ícone de `source` à thread de ícones (uma vez por fonte e tamanho até chegar).
+fn request_icon(source: &str, size: i32) {
+    let Ok(mut pending) = ICON_PENDING.lock() else { return };
+    if pending.iter().any(|(s, z)| s == source && *z == size) {
+        return;
+    }
+    pending.push((source.to_string(), size));
+    drop(pending);
+    let tx = ICON_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, i32)>();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            while let Ok((source, size)) = rx.recv() {
+                let icon = load_icon(&source, size);
+                if let (Some(p), Ok(mut cache)) = (&icon, ICON_CACHE.lock()) {
+                    if cache.len() >= ICON_CACHE_MAX {
+                        cache.remove(0);
+                    }
+                    cache.push((source.clone(), size, p.clone()));
+                }
+                if let Ok(mut done) = ICON_DONE.lock() {
+                    done.push((source, size, icon));
+                }
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+                    if let Ok(dock) = FindWindowW(windows::core::w!("Lumina"), None) {
+                        let _ = PostMessageW(Some(dock), WM_ICONS, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.send((source.to_string(), size));
+}
+
+/// Ícones que ficaram prontos desde a última vez: (fonte, tamanho, ícone).
+pub fn take_icons() -> Vec<(String, i32, Option<Pixmap>)> {
+    let done = ICON_DONE.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+    if let Ok(mut pending) = ICON_PENDING.lock() {
+        pending.retain(|(s, z)| !done.iter().any(|(ds, dz, _)| ds == s && dz == z));
+    }
+    done
+}
+
 /// Ícone em alta resolução, como pixmap RGBA pré-multiplicado.
 pub fn load_icon(source: &str, size: i32) -> Option<Pixmap> {
     let path = icon_override(source);
@@ -541,7 +604,12 @@ pub fn refresh(apps: &mut Vec<App>, icon_size: i32) -> bool {
 
     for key in order {
         if let Some((source, windows)) = groups.remove(&key) {
-            let icon = load_icon(&source, icon_size);
+            // O ícone sai numa thread à parte (o shell leva ~25 ms por app; na thread do dock
+            // isso derrubava quadros justo na animação de abrir). Já visto: vem do cache.
+            let icon = cached_icon(&source, icon_size);
+            if icon.is_none() {
+                request_icon(&source, icon_size);
+            }
             // Abertos não fixados vão para o fim (antes do Iniciar, se ele estiver na ponta).
             let at = apps.iter().position(|a| a.source == START && !a.pinned).unwrap_or(apps.len());
             apps.insert(at, App {
@@ -1293,5 +1361,27 @@ mod tests {
 
         // Tudo existe: nada a gravar.
         assert_eq!(heal_store_pins(r"C:\Windows\explorer.exe", &installed, exists), None);
+    }
+}
+#[cfg(test)]
+mod icones_em_outra_thread {
+    use super::*;
+
+    #[test]
+    fn icone_chega_pela_thread_e_fica_no_cache() {
+        let exe = r"C:\Windows\explorer.exe";
+        assert!(cached_icon(exe, 48).is_none());
+        request_icon(exe, 48);
+        request_icon(exe, 48); // pedido repetido não vira dois
+        let start = std::time::Instant::now();
+        let mut got = Vec::new();
+        while got.is_empty() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            got = take_icons();
+        }
+        assert_eq!(got.len(), 1);
+        assert!(got[0].2.is_some(), "ícone do explorer");
+        assert!(cached_icon(exe, 48).is_some());
+        assert!(ICON_PENDING.lock().unwrap().is_empty());
     }
 }

@@ -5,7 +5,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 ## Nucleo
 - `main.rs` - `main`, estrutura `Dock`, laco, molas (`spring`), auto-ocultar, zoom, janelas de vidro/conteudo, timers. Ver [[01-Arquitetura]].
 - `render.rs` - layout com zoom estilo macOS (`layout`, `box_rect`) e desenho do dock (`draw`, `Theme`, tinta, Liquid Glass).
-- `apps.rs` - apps fixados e abertos, icones, acoes de clique, importacao dos fixados da barra do Windows.
+- `apps.rs` - apps fixados e abertos, icones (app novo: extraido numa thread a parte, `WM_ICONS`, cache), acoes de clique, importacao dos fixados da barra do Windows.
 - `config.rs` - le/grava `settings.txt` (`get/set/flag/number`) e todos os getters das opcoes.
 - `settings.rs` - janela de Configuracoes (paginas Dock, Aparencia, Animacoes, Barra do topo, Geral).
 - `i18n.rs` + `locales/*.tsv` - traducao embutida (chave = texto em portugues).
@@ -24,6 +24,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 ## Vidro ([[04-Vidro-e-desfoque]])
 - `glass.rs` - `Glass`: modos `Dwm`, `Still`, `Live` e `Solid` ([[04-Vidro-e-desfoque]]).
 - `still.rs` - foto borrada do plano de fundo para o vidro parado.
+- `stall.rs` - vigia de travamentos da thread do dock: registra mensagem lenta (>100 ms) e "TRAVOU" (>1 s sem responder).
 - `gamemode.rs` - modo jogo: detecta o jogo, diz o que cortar, mensagens `Lumina.*` ([[07-Integracao-com-o-otimizador]]).
 - `glassprof.rs` - ajustes do vidro (desfoque, saturacao, brilho, cor) e predefinicoes de vidro.
 - `tint.rs`, `colordb.rs` - cor do app maximizado (topbar toma a cor) e cache SQLite das cores.

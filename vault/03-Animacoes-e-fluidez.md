@@ -42,6 +42,16 @@ um quadro sim, um nao. Medido: normal 14,1 ms/quadro, leve 6,6 ms (janela 1000x7
 `HOVER_RESPONSE`, `SLIDE_RESPONSE`, `SLIDE_DAMPING`. Mudar o alvo no meio nao da tranco (a velocidade continua).
 `animprof::spring` (controle "Mola") para o bloco.
 
+## Nada pesado na thread do dock
+Tudo que espera outro programa, o disco ou o compositor sai da thread do dock (ela desenha a animacao):
+- Icone de app que acabou de abrir: `apps::request_icon` (thread propria com COM, cache de 48), chega por
+  `apps::WM_ICONS`. Medido: ~25 ms por app no shell (80 ms com 3 apps novos) -> 0 na thread.
+- Foto do desfoque proprio: ver [[04-Vidro-e-desfoque]].
+- Repasse de icones da bandeja ao Explorer: `tray::forward_later`. Ainda sincrono: AppBar e outras
+  mensagens que o app espera resposta (`tray::forward`, ate 1 s; visto 50-100 ms no registro).
+- `stall.rs` registra no `lumina.log` o que passar de 100 ms ("lento: ...") e congelamento > 1 s ("TRAVOU").
+  Menu aberto/arrastar nao conta: a vigia cutuca a janela com WM_NULL e, se responde, e laco proprio.
+
 ## Ideias para o sistema inteiro (se o otimizador quiser)
 - Desligar a animacao nativa de minimizar enquanto a propria roda (`disable_native`/`restore_native`, `MinAnimate`).
 - Padrao "thread de alta prioridade + pacing por vblank + pool fixo" serve para qualquer overlay animado.
