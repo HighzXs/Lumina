@@ -37,6 +37,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, PostMessageW, WM_APP};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
+use crate::glass::shrink;
+
 /// Imagem nova pronta (postada para a janela do dock).
 pub const WM_STILL: u32 = WM_APP + 95;
 /// A imagem é guardada em 1/4 do tamanho (o desfoque esconde a diferença).
@@ -304,31 +306,6 @@ fn desktop() -> Option<Canvas> {
     }
 }
 
-/// Média dos blocos `DOWN` x `DOWN` de uma imagem BGRA `w` x `h` (saída opaca).
-fn shrink(full: &[u8], w: i32, h: i32) -> (Vec<u8>, i32, i32) {
-    let (sw, sh) = ((w + DOWN - 1) / DOWN, (h + DOWN - 1) / DOWN);
-    let mut out = vec![255u8; (sw * sh) as usize * 4];
-    for y in 0..sh {
-        for x in 0..sw {
-            let (mut sum, mut n) = ([0u32; 3], 0u32);
-            for yy in (y * DOWN..(y * DOWN + DOWN).min(h)).step_by(2) {
-                for xx in (x * DOWN..(x * DOWN + DOWN).min(w)).step_by(2) {
-                    let p = &full[(yy * w + xx) as usize * 4..];
-                    for c in 0..3 {
-                        sum[c] += p[c] as u32;
-                    }
-                    n += 1;
-                }
-            }
-            let o = (y * sw + x) as usize * 4;
-            for c in 0..3 {
-                out[o + c] = (sum[c] / n.max(1)) as u8;
-            }
-        }
-    }
-    (out, sw, sh)
-}
-
 /// A área de trabalho como o Explorer a desenha (com o programa de fundo vivo, se houver), por
 /// cima da cor sólida. Vem preta quando esse programa está parado: aí fica a cor.
 fn snapshot(canvas: &mut Canvas) {
@@ -427,13 +404,6 @@ mod tests {
         assert_eq!(scaled(DWPOS_FIT, 4000, 3000, 480, 270), (360, 270));
         assert_eq!(scaled(DWPOS_STRETCH, 4000, 3000, 480, 270), (480, 270));
         assert_eq!(scaled(DWPOS_CENTER, 800, 600, 480, 270), (200, 150));
-    }
-
-    #[test]
-    fn reduz_por_media() {
-        // 8x4: metade esquerda 0, metade direita 200.
-        let full: Vec<u8> = (0..32).flat_map(|i| [if i % 8 < 4 { 0 } else { 200 }; 4]).collect();
-        assert_eq!(shrink(&full, 8, 4), (vec![0, 0, 0, 255, 200, 200, 200, 255], 2, 1));
     }
 
     #[test]

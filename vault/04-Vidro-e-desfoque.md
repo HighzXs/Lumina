@@ -28,7 +28,18 @@ Refaz quando o plano de fundo muda (`SPI_SETDESKWALLPAPER`), ou a cada 60 s se q
 ## Desfoque ao vivo (`Live`, so opcional)
 Configuracoes -> Aparencia -> "Desfoque proprio" (`own_blur=1`). `exclude_own_windows()` usa
 `WDA_EXCLUDEFROMCAPTURE`, por isso **o dock some de prints, Meet e OBS**. Ate a 0.6.0 isto ligava sozinho com a
-transparencia desligada (era a causa do dock sumir na transmissao). `capture_blur`: `StretchBlt` para 1/4 e blur de caixa.
+transparencia desligada (era a causa do dock sumir na transmissao). `capture_blur`: `BitBlt` em tamanho cheio
+da janela com folga, reduzida pela **media** de cada bloco 4x4 (`glass::shrink`) e desfocada. A area lida fica
+presa a grade de 4 px da tela (`snap`) e o pincel e posto como no vidro parado (`Scale` 4 + `Offset`): o que nao
+se mexe atras do dock sai igual em toda foto. Antes era `StretchBlt` `COLORONCOLOR` (1 pixel de cada 16, grade
+andando com a janela): o fundo tremia na animacao e texto atras piscava.
+
+## Desfoque (`glass::finish`, vale para `Still` e `Live`)
+Tres passadas de caixa (quase gaussiano) em 16 bits (`FRAC` = 64) e um unico arredondamento final com
+pontilhado Bayer 4x4. Antes cada uma das 6 passadas cortava para baixo em 8 bits: vidro mais escuro e faixas
+nos degrades escuros (a ampliacao de 4x vira degraus de 16-32 px). Testes: `desfoque_nao_escurece`,
+`degrade_escuro_sem_faixas`, `imagem_lisa_continua_igual`. Custo medido: ~86 ms para 1120x360 (dois monitores,
+vidro parado, numa thread, uma vez); a foto ao vivo do dock e ~50x menor.
 
 A imagem (`Still` e `Live`) vai para a Composition por um D3D11 **WARP**: o dispositivo de video carregava o
 driver e o compilador de shaders no processo (medido: 61 MB -> 24 MB de memoria privada parada).

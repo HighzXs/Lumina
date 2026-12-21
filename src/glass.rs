@@ -312,15 +312,21 @@ impl Glass {
         }
         st.rect = Some((r.left, r.top, r.right, r.bottom));
         exclude_own_windows();
-        let Some((px, w, h)) = capture_blur(r) else { return };
+        let Some(shot) = capture_blur(r) else { return };
         let Some(graphics) = self.graphics(&mut st.graphics) else { return };
         let dims = st.live.dims;
-        if self.upload(&graphics, &mut st.live, &px, w, h).is_none() {
+        if self.upload(&graphics, &mut st.live, &shot.px, shot.w, shot.h).is_none() {
             return;
         }
         if let Some(b) = &st.live.brush {
-            let _ = b.SetStretch(CompositionStretch::Fill);
-            if st.shown != Some(Mode::Live) || dims != (w, h) {
+            // Presa à grade da tela (como o vidro parado): o que não se mexe atrás do dock sai
+            // igual em toda foto, e a animação não faz o fundo tremer.
+            let _ = b.SetStretch(CompositionStretch::None);
+            let _ = b.SetHorizontalAlignmentRatio(0.0);
+            let _ = b.SetVerticalAlignmentRatio(0.0);
+            let _ = b.SetScale(Vector2 { X: DOWN as f32, Y: DOWN as f32 });
+            let _ = b.SetOffset(Vector2 { X: (shot.x - r.left) as f32, Y: (shot.y - r.top) as f32 });
+            if st.shown != Some(Mode::Live) || dims != (shot.w, shot.h) {
                 let _ = self.visual.SetBrush(b);
                 st.shown = Some(Mode::Live);
             }
@@ -486,23 +492,37 @@ fn release_windows() {
     }
 }
 
-/// Divisor da foto: o desfoque é feito em 1/4 do tamanho e a Composition estica (suave).
+/// Divisor da foto: o desfoque é feito em 1/4 do tamanho e a Composition amplia (suave).
 const DOWN: i32 = 4;
 /// Folga ao redor da janela (pixels da tela) para o desfoque não ficar escuro/claro na borda.
 const PAD: i32 = 32;
 
-/// Foto desfocada do que está atrás de `r` (coordenadas da tela): BGRA opaco, `(pixels, largura, altura)`
-/// em 1/4 do tamanho.
-fn capture_blur(r: RECT) -> Option<(Vec<u8>, i32, i32)> {
+/// Foto desfocada do que está atrás de uma janela: BGRA opaco em 1/[`DOWN`], com o canto de cima
+/// à esquerda em (`x`, `y`) da tela.
+struct Capture {
+    px: Vec<u8>,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+}
+
+/// `from` puxado para trás até a grade de [`DOWN`] pixels que começa em `origin`. Com a área
+/// sempre na mesma grade, um pixel da tela cai sempre no mesmo bloco da foto reduzida.
+fn snap(from: i32, origin: i32) -> i32 {
+    origin + (from - origin).div_euclid(DOWN) * DOWN
+}
+
+/// Foto desfocada do que está atrás de `r` (coordenadas da tela), com folga em volta.
+fn capture_blur(r: RECT) -> Option<Capture> {
     use windows::Win32::Graphics::Gdi::{
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, GetDC, COLORONCOLOR, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w < DOWN || h < DOWN {
+    if r.right - r.left < DOWN || r.bottom - r.top < DOWN {
         return None;
     }
     let (vx, vy, vw, vh) = unsafe {
@@ -513,25 +533,25 @@ fn capture_blur(r: RECT) -> Option<(Vec<u8>, i32, i32)> {
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
     };
-    // Área lida da tela (com folga), cortada ao desktop.
-    let sx0 = (r.left - PAD).max(vx);
-    let sy0 = (r.top - PAD).max(vy);
+    // Área lida da tela (com folga), cortada ao desktop e presa à grade.
+    let sx0 = snap((r.left - PAD).max(vx), vx);
+    let sy0 = snap((r.top - PAD).max(vy), vy);
     let sx1 = (r.right + PAD).min(vx + vw);
     let sy1 = (r.bottom + PAD).min(vy + vh);
     let (sw, sh) = (sx1 - sx0, sy1 - sy0);
     if sw < DOWN || sh < DOWN {
         return None;
     }
-    let (bw, bh) = ((sw + DOWN - 1) / DOWN, (sh + DOWN - 1) / DOWN);
-    let mut small = vec![0u8; (bw * bh * 4) as usize];
-    unsafe {
+    // Lida em tamanho cheio e reduzida pela média de cada bloco: o StretchBlt antigo pegava um
+    // pixel de cada 16, e texto ou bordas atrás do dock piscavam.
+    let (mut small, bw, bh) = unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: bw,
-                biHeight: -bh,
+                biWidth: sw,
+                biHeight: -sh,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -540,93 +560,130 @@ fn capture_blur(r: RECT) -> Option<(Vec<u8>, i32, i32)> {
             ..Default::default()
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let ok = match CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let small = match CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(dib) if !bits.is_null() => {
                 let old = SelectObject(mem, dib.into());
-                SetStretchBltMode(mem, COLORONCOLOR);
-                let done = StretchBlt(mem, 0, 0, bw, bh, Some(screen), sx0, sy0, sw, sh, SRCCOPY | CAPTUREBLT).as_bool();
-                if done {
-                    std::ptr::copy_nonoverlapping(bits as *const u8, small.as_mut_ptr(), small.len());
-                }
+                let done = BitBlt(mem, 0, 0, sw, sh, Some(screen), sx0, sy0, SRCCOPY | CAPTUREBLT).is_ok();
+                let small = done.then(|| shrink(std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize), sw, sh));
                 SelectObject(mem, old);
                 let _ = DeleteObject(dib.into());
-                done
+                small
             }
-            _ => false,
+            _ => None,
         };
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        if !ok {
-            return None;
-        }
-    }
+        small?
+    };
     finish(&mut small, bw as usize, bh as usize);
-    // Recorta a janela (sem a folga): amostra a foto reduzida, repetindo a borda se faltar.
-    let (ow, oh) = ((w + DOWN - 1) / DOWN, (h + DOWN - 1) / DOWN);
-    let mut out = vec![255u8; (ow * oh * 4) as usize];
-    for y in 0..oh {
-        let sy = (((r.top + y * DOWN + DOWN / 2) - sy0) / DOWN).clamp(0, bh - 1);
-        for x in 0..ow {
-            let sx = (((r.left + x * DOWN + DOWN / 2) - sx0) / DOWN).clamp(0, bw - 1);
-            let from = ((sy * bw + sx) * 4) as usize;
-            let to = ((y * ow + x) * 4) as usize;
-            out[to..to + 3].copy_from_slice(&small[from..from + 3]);
+    Some(Capture { px: small, w: bw, h: bh, x: sx0, y: sy0 })
+}
+
+/// Média de cada bloco [`DOWN`] x [`DOWN`] de uma imagem BGRA `w` x `h` (saída opaca).
+pub fn shrink(full: &[u8], w: i32, h: i32) -> (Vec<u8>, i32, i32) {
+    let (sw, sh) = ((w + DOWN - 1) / DOWN, (h + DOWN - 1) / DOWN);
+    let mut out = vec![255u8; (sw * sh) as usize * 4];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (mut sum, mut n) = ([0u32; 3], 0u32);
+            for yy in y * DOWN..(y * DOWN + DOWN).min(h) {
+                let line = &full[(yy * w) as usize * 4..];
+                for xx in x * DOWN..(x * DOWN + DOWN).min(w) {
+                    let p = &line[xx as usize * 4..];
+                    for c in 0..3 {
+                        sum[c] += p[c] as u32;
+                    }
+                    n += 1;
+                }
+            }
+            let o = (y * sw + x) as usize * 4;
+            for c in 0..3 {
+                out[o + c] = ((sum[c] + n / 2) / n.max(1)) as u8;
+            }
         }
     }
-    Some((out, ow, oh))
+    (out, sw, sh)
 }
 
 /// Desfoque, saturação e brilho escolhidos nas Configurações, numa imagem BGRA já reduzida.
 pub fn finish(px: &mut [u8], w: usize, h: usize) {
     // Intensidade (0..100%): 1 a 7 pixels da foto reduzida por passada; 50% = 4 (padrão).
     let radius = 1 + (crate::config::glass_blur() * 0.06).round() as usize;
-    for _ in 0..3 {
-        box_blur(px, w, h, radius);
-    }
-    let sat = crate::config::glass_sat() / 100.0;
-    let bright = crate::config::glass_bright() * 2.55;
-    if sat == 1.0 && bright == 0.0 {
+    blur(px, w, h, radius, crate::config::glass_sat() / 100.0, crate::config::glass_bright() * 2.55);
+}
+
+/// Bits a mais de precisão durante o desfoque: só arredonda para 8 bits no fim.
+const FRAC: f32 = 64.0;
+/// Pontilhado ordenado 4x4 para o arredondamento final.
+const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+/// Três passadas de caixa (quase um gaussiano) em 16 bits e um único arredondamento final,
+/// pontilhado. Antes cada uma das 6 passadas cortava para baixo em 8 bits: o vidro saía mais
+/// escuro e com faixas nos degradês escuros. O canal alfa fica como está.
+fn blur(px: &mut [u8], w: usize, h: usize, radius: usize, sat: f32, bright: f32) {
+    if w == 0 || h == 0 {
         return;
     }
-    for p in px.chunks_exact_mut(4) {
-        let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
-        let gray = 0.114 * b + 0.587 * g + 0.299 * r;
-        let adjust = |c: f32| (gray + (c - gray) * sat + bright).clamp(0.0, 255.0) as u8;
-        (p[0], p[1], p[2]) = (adjust(b), adjust(g), adjust(r));
+    let mut a: Vec<u16> = px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|c| (p[c] as f32 * FRAC) as u16)).collect();
+    let mut b = vec![0u16; a.len()];
+    for _ in 0..3 {
+        blur_rows(&a, &mut b, w, h, radius);
+        blur_cols(&b, &mut a, w, h, radius);
+    }
+    let adjust = sat != 1.0 || bright != 0.0;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            let (mut cb, mut cg, mut cr) = (a[i] as f32 / FRAC, a[i + 1] as f32 / FRAC, a[i + 2] as f32 / FRAC);
+            if adjust {
+                let gray = 0.114 * cb + 0.587 * cg + 0.299 * cr;
+                let f = |c: f32| gray + (c - gray) * sat + bright;
+                (cb, cg, cr) = (f(cb), f(cg), f(cr));
+            }
+            // floor(v + d), d espalhado em (0, 1): na média dá v, sem degraus.
+            let d = (BAYER[y & 3][x & 3] as f32 + 0.5) / 16.0;
+            let q = |c: f32| (c + d).floor().clamp(0.0, 255.0) as u8;
+            let o = (y * w + x) * 4;
+            (px[o], px[o + 1], px[o + 2]) = (q(cb), q(cg), q(cr));
+        }
     }
 }
 
-/// Desfoque de caixa (horizontal e vertical) com borda repetida; o canal alfa fica como está.
-fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
+/// Caixa horizontal de raio `r` (3 canais seguidos por pixel), borda repetida.
+fn blur_rows(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
     let n = (2 * r + 1) as u32;
-    let mut line = vec![0u8; w.max(h) * 3];
-    // Horizontal.
+    let last = w as isize - 1;
     for y in 0..h {
-        let row = &mut px[y * w * 4..(y + 1) * w * 4];
+        let row = &src[y * w * 3..(y + 1) * w * 3];
+        let out = &mut dst[y * w * 3..(y + 1) * w * 3];
         for c in 0..3 {
-            let at = |i: isize| row[(i.clamp(0, w as isize - 1) as usize) * 4 + c] as u32;
+            let at = |i: isize| row[i.clamp(0, last) as usize * 3 + c] as u32;
             let mut sum: u32 = (-(r as isize)..=r as isize).map(at).sum();
             for x in 0..w {
-                line[x * 3 + c] = (sum / n) as u8;
+                out[x * 3 + c] = ((sum + n / 2) / n) as u16;
                 sum = sum + at((x + r + 1) as isize) - at(x as isize - r as isize);
             }
         }
-        for x in 0..w {
-            row[x * 4..x * 4 + 3].copy_from_slice(&line[x * 3..x * 3 + 3]);
+    }
+}
+
+/// Caixa vertical: soma por coluna, percorrendo as linhas em ordem (lê a memória na sequência).
+fn blur_cols(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
+    let n = (2 * r + 1) as u32;
+    let stride = w * 3;
+    let line = |y: isize| y.clamp(0, h as isize - 1) as usize * stride;
+    let mut sum = vec![0u32; stride];
+    for k in -(r as isize)..=r as isize {
+        let o = line(k);
+        for (s, v) in sum.iter_mut().zip(&src[o..o + stride]) {
+            *s += *v as u32;
         }
     }
-    // Vertical.
-    for x in 0..w {
-        for c in 0..3 {
-            let at = |i: isize| px[((i.clamp(0, h as isize - 1) as usize) * w + x) * 4 + c] as u32;
-            let mut sum: u32 = (-(r as isize)..=r as isize).map(at).sum();
-            for y in 0..h {
-                line[y * 3 + c] = (sum / n) as u8;
-                sum = sum + at((y + r + 1) as isize) - at(y as isize - r as isize);
-            }
-        }
-        for y in 0..h {
-            px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&line[y * 3..y * 3 + 3]);
+    for y in 0..h {
+        let (add, sub, o) = (line((y + r + 1) as isize), line(y as isize - r as isize), y * stride);
+        for i in 0..stride {
+            dst[o + i] = ((sum[i] + n / 2) / n) as u16;
+            sum[i] = sum[i] + src[add + i] as u32 - src[sub + i] as u32;
         }
     }
 }
@@ -641,5 +698,68 @@ mod tests {
         assert_eq!(choose(false, true, true), Mode::Live);
         assert_eq!(choose(false, false, true), Mode::Still);
         assert_eq!(choose(false, false, false), Mode::Dwm);
+    }
+
+    #[test]
+    fn grade_da_foto_ao_vivo() {
+        assert_eq!(snap(10, 0), 8);
+        assert_eq!(snap(8, 0), 8);
+        assert_eq!(snap(-3, -1920), -4);
+        // Janela andando 1 px: a área lida só pula de 4 em 4.
+        assert_eq!((snap(101, 0), snap(102, 0), snap(103, 0), snap(104, 0)), (100, 100, 100, 104));
+    }
+
+    #[test]
+    fn reduz_pela_media_do_bloco() {
+        // 8x4: metade esquerda 0, metade direita 200.
+        let full: Vec<u8> = (0..32).flat_map(|i| [if i % 8 < 4 { 0 } else { 200 }; 4]).collect();
+        assert_eq!(shrink(&full, 8, 4), (vec![0, 0, 0, 255, 200, 200, 200, 255], 2, 1));
+        // Linha com 1 pixel claro em 16: a média vê, o "um a cada 16" de antes não via.
+        let mut dot = vec![0u8; 4 * 4 * 4];
+        dot[5 * 4..5 * 4 + 3].copy_from_slice(&[160, 160, 160]);
+        assert_eq!(shrink(&dot, 4, 4).0[..3], [10, 10, 10]);
+    }
+
+    fn mean(px: &[u8]) -> f64 {
+        px.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>() / (px.len() / 4) as f64
+    }
+
+    #[test]
+    fn desfoque_nao_escurece() {
+        // Xadrez 10/11 (fundo escuro): a média tem de continuar 10,5.
+        let (w, h) = (64, 32);
+        let mut px: Vec<u8> = (0..w * h).flat_map(|i| { let v = 10 + ((i % w + i / w) % 2) as u8; [v, v, v, 255] }).collect();
+        blur(&mut px, w, h, 4, 1.0, 0.0);
+        assert!((mean(&px) - 10.5).abs() < 0.1, "média {}", mean(&px));
+        assert!(px.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn degrade_escuro_sem_faixas() {
+        // Degradê escuro que sobe 1 nível a cada 8 px: arredondado sem pontilhado, o desfoque
+        // devolve faixas lisas de 8 px (que a ampliação de 4x vira degraus de 32 px na tela).
+        let (w, h) = (256, 16);
+        let mut px: Vec<u8> = (0..w * h).flat_map(|i| { let v = 20 + ((i % w) / 8) as u8; [v, v, v, 255] }).collect();
+        blur(&mut px, w, h, 7, 1.0, 0.0);
+        let row = &px[8 * w * 4 + 32 * 4..9 * w * 4 - 32 * 4];
+        let longest = row.chunks_exact(4).collect::<Vec<_>>().chunk_by(|a, b| a[0] == b[0]).map(<[_]>::len).max().unwrap();
+        assert!(longest <= 4, "faixa de {longest} px");
+    }
+
+    #[test]
+    fn imagem_lisa_continua_igual() {
+        let mut px = [37u8, 90, 200, 255].repeat(40 * 20);
+        blur(&mut px, 40, 20, 5, 1.0, 0.0);
+        assert!(px.chunks_exact(4).all(|p| p == [37, 90, 200, 255]));
+    }
+
+    #[test]
+    fn tempo_da_tela_inteira() {
+        // Dois monitores (4480x1440) em 1/4: 1120x360, raio padrão.
+        let (w, h) = (1120, 360);
+        let mut px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 97) as u8, (i % 13) as u8, 255]).collect();
+        let t = std::time::Instant::now();
+        blur(&mut px, w, h, 4, 1.1, 5.0);
+        eprintln!("desfoque 1120x360: {:?}", t.elapsed());
     }
 }
