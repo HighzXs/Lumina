@@ -156,12 +156,21 @@ pub fn draw(
     focus: Option<usize>,
     fast: bool,
 ) {
+    draw_back(pm, slots, m, theme, hover, None);
+    draw_front(pm, slots, seps, apps, m, theme, focus, fast);
+}
+
+/// O que a lente do Liquid Glass mostra e onde a imagem do dock está na tela.
+pub type Lens<'a> = (&'a crate::lens::Backdrop, (i32, i32));
+
+/// Fundo do dock: a lente (com imagem do que está atrás) ou a tinta sobre a janela de vidro.
+pub fn draw_back(pm: &mut Pixmap, slots: &[Slot], m: &Metrics, theme: &Theme, hover: f32, lens: Option<Lens>) {
     pm.fill(Color::TRANSPARENT);
     let Some((l, t, r, b)) = box_rect(slots, m, pm.height() as f32) else {
         return;
     };
+    let plate = crate::lens::Plate { l, t, r, b, radius: m.radius };
     let (l, t, r, b) = (l as f32, t as f32, r as f32, b as f32);
-    let icon_bottom = b - m.pad;
     let id = Transform::identity();
 
     // Área quase invisível acima do fundo: mantém o mouse "dentro" do dock enquanto há zoom
@@ -170,6 +179,13 @@ pub fn draw(
         if let Some(rect) = Rect::from_ltrb(l, 0.0, r, t) {
             pm.fill_rect(rect, &solid([0, 0, 0, 1]), id, None);
         }
+    }
+
+    if let Some((back, origin)) = lens {
+        // A lente já se destaca pela borda: metade da tinta deixa o vidro limpo.
+        let [r, g, b, a] = theme.tint;
+        crate::lens::paint(&mut pm.as_mut(), &plate, origin, back, [r, g, b, a / 2], theme.light);
+        return;
     }
 
     // Vidro: o desfoque vem da janela de fundo; aqui só a tinta e a borda.
@@ -196,6 +212,27 @@ pub fn draw(
         let stroke = Stroke { width: 1.0, ..Default::default() };
         pm.stroke_path(&border, &solid(theme.border), &stroke, id, None);
     }
+
+}
+
+/// Divisores, ícones e indicadores, por cima do fundo.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_front(
+    pm: &mut Pixmap,
+    slots: &[Slot],
+    seps: &[usize],
+    apps: &[&App],
+    m: &Metrics,
+    theme: &Theme,
+    focus: Option<usize>,
+    fast: bool,
+) {
+    let Some((_, t, _, b)) = box_rect(slots, m, pm.height() as f32) else {
+        return;
+    };
+    let (t, b) = (t as f32, b as f32);
+    let icon_bottom = b - m.pad;
+    let id = Transform::identity();
 
     // Divisores: 1 px, quase a altura do ícone, centralizados no fundo.
     let div_h = (m.base * 0.9).round();

@@ -23,6 +23,7 @@ mod log;
 mod media;
 mod animprof;
 mod minimize;
+mod lens;
 mod music;
 mod stall;
 mod panel;
@@ -139,6 +140,8 @@ struct Dock {
     glass_rect: Option<(i32, i32, i32, i32)>,
     /// Janela do vidro na tela (x, y, largura, altura): na animação pode ser maior que a caixa.
     glass_win: Option<(i32, i32, i32, i32)>,
+    /// Ícones e divisores sem o fundo (só com a lente do Liquid Glass).
+    front: Option<tiny_skia::Pixmap>,
     glass_fx: Option<glass::Glass>,
     m: Metrics,
     theme: Theme,
@@ -218,7 +221,8 @@ impl Dock {
                 scale,
                 glass_rect: None,
                 glass_win: None,
-                glass_fx: glass::Glass::new(glass, m.radius).ok(),
+                front: None,
+                glass_fx: glass::Glass::new(glass, m.radius).ok().inspect(|fx| fx.watch()),
                 apps: apps::load_pinned(icon_size),
                 stacks: stacks::Stacks::new(icon_size),
                 icon_size,
@@ -456,6 +460,12 @@ impl Dock {
     }
 
     fn redraw(&mut self) {
+        self.redraw_with(true);
+    }
+
+    /// `front` = false: só o que está atrás do vidro mudou (Liquid Glass); os ícones já desenhados
+    /// são reaproveitados.
+    fn redraw_with(&mut self, front: bool) {
         if !self.shown {
             return;
         }
@@ -470,7 +480,27 @@ impl Dock {
         let fg = HWND(LAST_FG.load(Ordering::Relaxed) as *mut c_void);
         let focus = self.apps.iter().position(|a| a.windows.contains(&fg));
         let items: Vec<&App> = self.apps.iter().chain(visible_stacks(&self.stacks.items)).collect();
-        render::draw(&mut self.pixmap, &slots, &seps, &items, &self.m, &self.theme, self.hover, focus, self.animating);
+        match self.glass_fx.as_ref().and_then(|fx| fx.lens()) {
+            Some(back) => {
+                let origin = (self.pos.x, self.pos.y + self.offset());
+                let (w, h) = (self.pixmap.width(), self.pixmap.height());
+                let kept = self.front.take().filter(|f| (f.width(), f.height()) == (w, h));
+                let reuse = !front && kept.is_some();
+                if let Some(mut layer) = kept.or_else(|| tiny_skia::Pixmap::new(w, h)) {
+                    if !reuse {
+                        layer.fill(tiny_skia::Color::TRANSPARENT);
+                        render::draw_front(&mut layer, &slots, &seps, &items, &self.m, &self.theme, focus, self.animating);
+                    }
+                    render::draw_back(&mut self.pixmap, &slots, &self.m, &self.theme, self.hover, Some((&back, origin)));
+                    self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &Default::default(), tiny_skia::Transform::identity(), None);
+                    self.front = Some(layer);
+                }
+            }
+            None => {
+                self.front = None;
+                render::draw(&mut self.pixmap, &slots, &seps, &items, &self.m, &self.theme, self.hover, focus, self.animating);
+            }
+        }
         self.update_glass(render::box_rect(&slots, &self.m, self.pixmap.height() as f32));
 
         // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado.
@@ -1937,10 +1967,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            glass::WM_LENS => {
+                with_docks(|d| {
+                    // Animando, o próximo quadro já usa a imagem nova.
+                    if d.glass.0 as usize == wp.0 && !d.animating {
+                        d.redraw_with(false);
+                    }
+                });
+                LRESULT(0)
+            }
             still::WM_STILL => {
                 with_docks(|d| {
                     if let Some(fx) = &d.glass_fx {
                         fx.refresh();
+                        if fx.lens().is_some() {
+                            d.redraw();
+                        }
                     }
                 });
                 LRESULT(0)

@@ -23,6 +23,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 
 ## Vidro ([[04-Vidro-e-desfoque]])
 - `glass.rs` - `Glass`: modos `Dwm`, `Still`, `Live` e `Solid` ([[04-Vidro-e-desfoque]]).
+- `lens.rs` - lente do Liquid Glass: refracao na borda do dock (`paint`, `Backdrop`) ([[04-Vidro-e-desfoque]]).
 - `still.rs` - foto borrada do plano de fundo para o vidro parado.
 - `stall.rs` - vigia de travamentos da thread do dock: registra mensagem lenta (>100 ms) e "TRAVOU" (>1 s sem responder).
 - `gamemode.rs` - modo jogo: detecta o jogo, diz o que cortar, mensagens `Lumina.*` ([[07-Integracao-com-o-otimizador]]).

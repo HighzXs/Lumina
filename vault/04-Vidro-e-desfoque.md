@@ -73,7 +73,29 @@ Configuracoes -> Aparencia -> "Personalizar o vidro": `glass_blur` (0-100, padra
 a cor vale em dock, paineis e barra. Predefinicoes com nome em `glass_presets.txt` (`glassprof.rs`).
 
 ## Liquid Glass (BETA)
-Chave `liquid_glass=1`: tinta mais clara, brilho especular na borda e reflexo (`glass_sheen`, `liquid_sheen`). Padrao desligado.
+Chave `liquid_glass=1`. Padrao desligado.
+
+**Dock: lente de verdade (`lens.rs`).** O fundo do dock e uma placa de vidro de borda curva (superelipse). Cada
+ponto da borda (`BEZEL` = 42% da altura) mostra a imagem de tras em outro lugar, pelo desvio da lei de Snell
+(`shift`, indice 1,5), com o azul dobrando um pouco mais que o vermelho (`SPREAD`) e brilho conforme o lado para
+onde a borda aponta (`LIGHT`). No meio o vidro e plano. `dome` da o relevo das pontas (pilula esticada ate o canto
+real: sem vinco nem risco). Entre as pontas a borda e reta, entao a conta e por linha: ~1,4 ms por quadro.
+
+- E desenhada na imagem dos icones (`render::draw_back`), nao na janela de vidro: acompanha o zoom no mesmo
+  quadro. A janela de vidro fica coberta e so recebe a primeira foto.
+- Imagem de tras (`Backdrop`, `Glass::lens`): no `Live`, a foto da tela em 1/2 com desfoque leve; no `Still`, o
+  plano de fundo em 1/4. No `Dwm` (transparencia do Windows ligada, sem desfoque proprio) e no `Solid` nao ha como
+  ler o que esta atras: continua o brilho pintado (`glass_sheen`).
+- O fundo quase nitido denunciaria foto velha, entao o vidro do dock acompanha a tela (`watch`, `follow`): fotos
+  seguidas (`PACE`) enquanto algo muda, e 5 por segundo depois de 6 iguais (`PACE_CALM`; comparadas por hash,
+  sem desfocar). Escondido, o timer para. Foto nova posta `WM_LENS`, que redesenha so o fundo (os icones ficam
+  guardados em `Dock::front`).
+- `glass_blur` = 0 deixa o vidro limpo, com a distorcao mais visivel; perto de 100 ela quase some.
+
+Medido (mouse simulado rapido): ~58 quadros/s com e sem lente. CPU com o dock visivel e o mouse parado, em % de um
+nucleo: 0,9 sem lente; 2,5 com o fundo parado; ~21 com tudo mudando atras (video).
+
+**Paineis e barra do topo:** ainda so pintura (`glass_sheen`, `liquid_sheen`).
 
 ## Pendente
-Dono quer arrumar depois os dois recursos beta (desfoque proprio e Liquid Glass).
+Refracao nos paineis e na barra do topo, se o dono quiser.

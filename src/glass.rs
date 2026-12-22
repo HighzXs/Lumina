@@ -25,6 +25,8 @@ use windows::Win32::System::WinRT::{
 };
 use windows::core::{BOOL, Interface, Result};
 
+use crate::lens::Backdrop;
+
 const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
 
 thread_local! {
@@ -130,7 +132,15 @@ thread_local! {
 }
 
 /// Foto ao vivo em andamento numa thread à parte: `None` = ainda fazendo, `Some(None)` = falhou.
-type Job = std::sync::Arc<std::sync::Mutex<Option<Option<Capture>>>>;
+type Job = std::sync::Arc<std::sync::Mutex<Option<Option<Shot>>>>;
+
+/// Imagem nova para a lente do Liquid Glass (postada para a janela do dock; wParam = o vidro).
+pub const WM_LENS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 98;
+/// Acompanhando o fundo: espera entre fotos com algo se movendo, e com tudo parado.
+const PACE: Duration = Duration::from_millis(16);
+const PACE_CALM: Duration = Duration::from_millis(200);
+/// Fotos iguais seguidas para passar ao ritmo parado.
+const CALM_AFTER: u32 = 6;
 
 /// Timer no vidro enquanto a foto ao vivo está sendo feita (vê se ficou pronta).
 const LIVE_TIMER: usize = 0x4C56;
@@ -148,6 +158,14 @@ pub struct Inner {
     job: Job,
     busy: Cell<bool>,
     again: Cell<bool>,
+    /// Fundo do dock: com o Liquid Glass, acompanha o que se move atrás (ver [`Inner::watch`]).
+    watch: Cell<bool>,
+    lens: RefCell<Option<std::sync::Arc<Backdrop>>>,
+    /// Resumo da última foto (igual = nada mudou atrás) e quantas seguidas vieram iguais.
+    seen: Cell<u64>,
+    calm: Cell<u32>,
+    /// Quando sai a próxima foto do acompanhamento.
+    due: Cell<Option<Instant>>,
 }
 
 /// Aplica as fotos ao vivo que ficaram prontas nos vidros desta thread.
@@ -159,10 +177,14 @@ fn flush() {
 }
 
 unsafe extern "system" fn live_tick(hwnd: HWND, _: u32, id: usize, _: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::KillTimer;
     flush();
-    let busy = GLASSES.with_borrow(|g| g.iter().filter_map(std::rc::Weak::upgrade).any(|g| g.hwnd == hwnd && g.busy.get()));
-    if !busy {
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), id) };
+    let mine = GLASSES.with_borrow(|g| g.iter().filter_map(std::rc::Weak::upgrade).find(|g| g.hwnd == hwnd));
+    if mine.as_ref().is_some_and(|g| g.busy.get()) {
+        return;
+    }
+    if !mine.is_some_and(|g| g.follow()) {
+        let _ = unsafe { KillTimer(Some(hwnd), id) };
     }
 }
 
@@ -212,6 +234,11 @@ impl Glass {
                 job: Default::default(),
                 busy: Cell::new(false),
                 again: Cell::new(false),
+                watch: Cell::new(false),
+                lens: RefCell::new(None),
+                seen: Cell::new(0),
+                calm: Cell::new(0),
+                due: Cell::new(None),
             });
             GLASSES.with_borrow_mut(|g| {
                 g.retain(|w| w.strong_count() > 0);
@@ -236,6 +263,55 @@ impl Inner {
     pub fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
         let _ = self.shape.SetOffset(Vector2 { X: x, Y: y });
         let _ = self.shape.SetSize(Vector2 { X: w, Y: h });
+    }
+
+    /// Vidro do dock: com o Liquid Glass o fundo fica quase nítido, e uma foto velha apareceria
+    /// (página rolando, vídeo). Enquanto o vidro está na tela, tira fotos seguidas.
+    pub fn watch(&self) {
+        self.watch.set(true);
+    }
+
+    /// O que a lente mostra agora; `None` = sem lente (desligada, ou modo em que não dá para ler o
+    /// que está atrás: vidro do Windows e modo jogo).
+    pub fn lens(&self) -> Option<std::sync::Arc<Backdrop>> {
+        if !crate::config::liquid_glass() {
+            return None;
+        }
+        match mode() {
+            Mode::Live => self.lens.borrow().clone(),
+            Mode::Still => crate::still::get().and_then(|s| s.clear.clone()),
+            Mode::Dwm | Mode::Solid => None,
+        }
+    }
+
+    /// Um passo do acompanhamento do fundo. `false` = nada a acompanhar (o timer pode parar).
+    fn follow(&self) -> bool {
+        if !self.watch.get() || mode() != Mode::Live {
+            return false;
+        }
+        if !crate::config::liquid_glass() {
+            // Acabou de ser desligado: uma última foto, para o vidro comum.
+            if self.lens.take().is_some() {
+                self.refresh_live(true);
+                return true;
+            }
+            return false;
+        }
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }.as_bool() {
+            return false;
+        }
+        match self.due.get() {
+            Some(at) if Instant::now() >= at => self.refresh_live(true),
+            Some(_) => {}
+            None => {
+                let pace = if self.calm.get() >= CALM_AFTER { PACE_CALM } else { PACE };
+                self.due.set(Some(Instant::now() + pace));
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, pace.as_millis() as u32, Some(live_tick));
+                }
+            }
+        }
+        true
     }
 
     /// Este vidro nunca aparece desfocado (fica com opacidade 0): não gasta foto nem imagem.
@@ -383,9 +459,17 @@ impl Inner {
         drop(st);
         exclude_own_windows();
         self.busy.set(true);
+        self.due.set(None);
         let job = self.job.clone();
+        let lens = self.watch.get() && crate::config::liquid_glass();
+        let want = Want {
+            lens,
+            // Com a lente por cima, o vidro da Composition fica coberto: basta a primeira foto.
+            glass: !lens || self.own.borrow().shown != Some(Mode::Live),
+            seen: self.seen.get(),
+        };
         std::thread::spawn(move || {
-            let shot = capture_blur(r);
+            let shot = capture_blur(r, want);
             if let Ok(mut j) = job.lock() {
                 *j = Some(shot);
             }
@@ -399,11 +483,26 @@ impl Inner {
     fn apply_live(&self) {
         let Some(shot) = self.job.lock().ok().and_then(|mut j| j.take()) else { return };
         self.busy.set(false);
-        if let Some(shot) = shot
-            && mode() == Mode::Live
-            && !self.idle.get()
-        {
-            self.show_live(&shot);
+        match shot {
+            Some(Shot::New(shot)) if mode() == Mode::Live && !self.idle.get() => {
+                self.calm.set(0);
+                self.seen.set(shot.seen);
+                if !shot.px.is_empty() {
+                    self.show_live(&shot);
+                }
+                let lens = shot.clear.is_some();
+                self.lens.replace(shot.clear);
+                if lens {
+                    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+                    unsafe {
+                        if let Ok(dock) = FindWindowW(windows::core::w!("Lumina"), None) {
+                            let _ = PostMessageW(Some(dock), WM_LENS, windows::Win32::Foundation::WPARAM(self.hwnd.0 as usize), LPARAM(0));
+                        }
+                    }
+                }
+            }
+            Some(Shot::Same) => self.calm.set(self.calm.get().saturating_add(1)),
+            _ => {}
         }
         if self.again.replace(false) {
             self.refresh_live(true);
@@ -614,11 +713,54 @@ const PAD: i32 = 32;
 /// Foto desfocada do que está atrás de uma janela: BGRA opaco em 1/[`DOWN`], com o canto de cima
 /// à esquerda em (`x`, `y`) da tela.
 struct Capture {
+    /// Resumo do que foi lido (ver [`Shot::Same`]).
+    seen: u64,
+    /// A mesma área quase nítida, para a lente do Liquid Glass.
+    clear: Option<std::sync::Arc<Backdrop>>,
+    /// Vazia quando só a lente foi pedida.
     px: Vec<u8>,
     w: i32,
     h: i32,
     x: i32,
     y: i32,
+}
+
+/// O que uma foto tem de trazer.
+struct Want {
+    /// A imagem da lente.
+    lens: bool,
+    /// O desfoque comum, para a Composition.
+    glass: bool,
+    /// Resumo da foto anterior.
+    seen: u64,
+}
+
+enum Shot {
+    New(Capture),
+    /// Nada mudou atrás desde a foto anterior: nem desfoca de novo.
+    Same,
+}
+
+/// Folga da foto com a lente: o dock cresce no zoom e desliza ao aparecer sem sair da imagem.
+const LENS_PAD: (i32, i32) = (160, 112);
+/// A imagem da lente é guardada em metade do tamanho.
+const LENS_DOWN: i32 = 2;
+
+/// Imagem da lente a partir da tela lida (BGRA `w` x `h`, canto em `x`, `y`). `strength`: 0..100.
+#[allow(clippy::too_many_arguments)]
+pub fn lens_image(full: &[u8], w: i32, h: i32, x: i32, y: i32, strength: f32, sat: f32, bright: f32) -> Backdrop {
+    let (px, w, h) = shrink_by::<{ LENS_DOWN as usize }>(full, w, h);
+    let mut back = Backdrop { px, w, h, x, y, down: LENS_DOWN };
+    soften(&mut back, strength, sat, bright);
+    back
+}
+
+/// Desfoque leve da lente (mais que isso e a distorção some); 0 = vidro limpo.
+pub fn soften(back: &mut Backdrop, strength: f32, sat: f32, bright: f32) {
+    let radius = (strength * 0.025 * LENS_DOWN as f32 / back.down as f32).round() as usize;
+    if radius > 0 || sat != 1.0 || bright != 0.0 {
+        blur(&mut back.px, back.w as usize, back.h as usize, radius, sat, bright);
+    }
 }
 
 /// `from` puxado para trás até a grade de [`DOWN`] pixels que começa em `origin`. Com a área
@@ -628,9 +770,10 @@ fn snap(from: i32, origin: i32) -> i32 {
 }
 
 /// Foto desfocada do que está atrás de `r` (coordenadas da tela), com folga em volta.
-fn capture_blur(r: RECT) -> Option<Capture> {
+fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
+    let lens = want.lens;
     use windows::Win32::Graphics::Gdi::{
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, CreateCompatibleDC, CreateDIBSection,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -648,17 +791,32 @@ fn capture_blur(r: RECT) -> Option<Capture> {
         )
     };
     // Área lida da tela (com folga), cortada ao desktop e presa à grade.
-    let sx0 = snap((r.left - PAD).max(vx), vx);
-    let sy0 = snap((r.top - PAD).max(vy), vy);
-    let sx1 = (r.right + PAD).min(vx + vw);
-    let sy1 = (r.bottom + PAD).min(vy + vh);
+    let (pad_x, pad_y) = if lens { LENS_PAD } else { (PAD, PAD) };
+    let sx0 = snap((r.left - pad_x).max(vx), vx);
+    let sy0 = snap((r.top - pad_y).max(vy), vy);
+    let sx1 = (r.right + pad_x).min(vx + vw);
+    let sy1 = (r.bottom + pad_y).min(vy + vh);
     let (sw, sh) = (sx1 - sx0, sy1 - sy0);
     if sw < DOWN || sh < DOWN {
         return None;
     }
     // Lida em tamanho cheio e reduzida pela média de cada bloco: o StretchBlt antigo pegava um
     // pixel de cada 16, e texto ou bordas atrás do dock piscavam.
-    let (mut small, bw, bh) = unsafe {
+    let (strength, sat, bright) = (crate::config::glass_blur(), crate::config::glass_sat() / 100.0, crate::config::glass_bright() * 2.55);
+    let read = |full: &[u8]| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (sx0, sy0, sw, sh, lens, strength as i32, (sat * 100.0) as i32, bright as i32).hash(&mut hash);
+        full.hash(&mut hash);
+        let now = hash.finish();
+        // Só o acompanhamento da lente repete fotos do mesmo lugar.
+        if lens && !want.glass && now == want.seen {
+            return Err(Shot::Same);
+        }
+        let clear = lens.then(|| std::sync::Arc::new(lens_image(full, sw, sh, sx0, sy0, strength, sat, bright)));
+        Ok((now, clear, want.glass.then(|| shrink(full, sw, sh)).unwrap_or_default()))
+    };
+    let got = unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let info = BITMAPINFO {
@@ -677,8 +835,8 @@ fn capture_blur(r: RECT) -> Option<Capture> {
         let small = match CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(dib) if !bits.is_null() => {
                 let old = SelectObject(mem, dib.into());
-                let done = BitBlt(mem, 0, 0, sw, sh, Some(screen), sx0, sy0, SRCCOPY | CAPTUREBLT).is_ok();
-                let small = done.then(|| shrink(std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize), sw, sh));
+                let done = BitBlt(mem, 0, 0, sw, sh, Some(screen), sx0, sy0, SRCCOPY).is_ok();
+                let small = done.then(|| read(std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize)));
                 SelectObject(mem, old);
                 let _ = DeleteObject(dib.into());
                 small
@@ -689,34 +847,48 @@ fn capture_blur(r: RECT) -> Option<Capture> {
         ReleaseDC(None, screen);
         small?
     };
-    finish(&mut small, bw as usize, bh as usize);
-    Some(Capture { px: small, w: bw, h: bh, x: sx0, y: sy0 })
+    let (seen, clear, (mut small, bw, bh)) = match got {
+        Ok(new) => new,
+        Err(same) => return Some(same),
+    };
+    if want.glass {
+        finish(&mut small, bw as usize, bh as usize);
+    }
+    Some(Shot::New(Capture { seen, clear, px: small, w: bw, h: bh, x: sx0, y: sy0 }))
 }
 
 /// Média de cada bloco [`DOWN`] x [`DOWN`] de uma imagem BGRA `w` x `h` (saída opaca).
 pub fn shrink(full: &[u8], w: i32, h: i32) -> (Vec<u8>, i32, i32) {
-    let (sw, sh) = ((w + DOWN - 1) / DOWN, (h + DOWN - 1) / DOWN);
-    let mut out = vec![255u8; (sw * sh) as usize * 4];
-    for y in 0..sh {
-        for x in 0..sw {
-            let (mut sum, mut n) = ([0u32; 3], 0u32);
-            for yy in y * DOWN..(y * DOWN + DOWN).min(h) {
-                let line = &full[(yy * w) as usize * 4..];
-                for xx in x * DOWN..(x * DOWN + DOWN).min(w) {
-                    let p = &line[xx as usize * 4..];
+    shrink_by::<{ DOWN as usize }>(full, w, h)
+}
+
+/// O fator é constante de compilação: assim o laço de dentro é desenrolado (roda a cada foto da lente).
+fn shrink_by<const D: usize>(full: &[u8], w: i32, h: i32) -> (Vec<u8>, i32, i32) {
+    let (w, h) = (w as usize, h as usize);
+    let (sw, sh) = (w.div_ceil(D), h.div_ceil(D));
+    let mut out = vec![255u8; sw * sh * 4];
+    let mut sums = vec![[0u32; 3]; sw];
+    for (y, line) in out.chunks_exact_mut(sw * 4).enumerate() {
+        sums.fill([0; 3]);
+        let rows = y * D..(y * D + D).min(h);
+        let tall = rows.len();
+        for yy in rows {
+            for (sum, block) in sums.iter_mut().zip(full[yy * w * 4..][..w * 4].chunks(D * 4)) {
+                for p in block.chunks_exact(4) {
                     for c in 0..3 {
                         sum[c] += p[c] as u32;
                     }
-                    n += 1;
                 }
             }
-            let o = (y * sw + x) as usize * 4;
+        }
+        for (x, (out, sum)) in line.chunks_exact_mut(4).zip(&sums).enumerate() {
+            let n = (tall * D.min(w - x * D)) as u32;
             for c in 0..3 {
-                out[o + c] = ((sum[c] + n / 2) / n.max(1)) as u8;
+                out[c] = ((sum[c] + n / 2) / n) as u8;
             }
         }
     }
-    (out, sw, sh)
+    (out, sw as i32, sh as i32)
 }
 
 /// Desfoque, saturação e brilho escolhidos nas Configurações, numa imagem BGRA já reduzida.

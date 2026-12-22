@@ -53,6 +53,8 @@ const RENDER_FULL: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 /// Plano de fundo desfocado de toda a área de trabalho: BGRA opaco, `w` x `h` em 1/[`DOWN`].
 pub struct Shot {
     pub px: Vec<u8>,
+    /// O mesmo plano de fundo quase nítido, para a lente (só com o Liquid Glass ligado).
+    pub clear: Option<Arc<crate::lens::Backdrop>>,
     pub w: i32,
     pub h: i32,
     /// Canto de cima à esquerda da área coberta, em coordenadas da tela.
@@ -142,6 +144,7 @@ fn key() -> u64 {
     (crate::config::glass_blur() as i32, crate::config::glass_sat() as i32, crate::config::glass_bright() as i32).hash(&mut h);
     crate::config::wallpaper().hash(&mut h);
     crate::light_theme().hash(&mut h);
+    crate::config::liquid_glass().hash(&mut h);
     let wallpaper = std::env::var_os("APPDATA")
         .map(|a| std::path::PathBuf::from(a).join(r"Microsoft\Windows\Themes\TranscodedWallpaper"));
     wallpaper.and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok()).hash(&mut h);
@@ -374,9 +377,14 @@ fn render() -> Option<Shot> {
         unsafe { CoUninitialize() };
     }
     let mut c = canvas?;
+    let clear = crate::config::liquid_glass().then(|| {
+        let mut b = crate::lens::Backdrop { px: c.px.clone(), w: c.w, h: c.h, x: c.area.left, y: c.area.top, down: DOWN };
+        crate::glass::soften(&mut b, crate::config::glass_blur(), crate::config::glass_sat() / 100.0, crate::config::glass_bright() * 2.55);
+        Arc::new(b)
+    });
     crate::glass::finish(&mut c.px, c.w as usize, c.h as usize);
     let made = MADE.fetch_add(1, Ordering::AcqRel) + 1;
-    Some(Shot { px: c.px, w: c.w, h: c.h, x: c.area.left, y: c.area.top, made })
+    Some(Shot { px: c.px, clear, w: c.w, h: c.h, x: c.area.left, y: c.area.top, made })
 }
 
 #[cfg(test)]
