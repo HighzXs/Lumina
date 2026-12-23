@@ -63,3 +63,8 @@ A queda das 09:15 foi com uma versao intermediaria, que ainda avisava ao abrir.
 Se voltar a cair: no Wallpaper Engine, usar papel de parede por monitor em vez de duplicado deve evitar o `CreateClone`
 (nao testado).
 Cuidado ao testar: caido, o processo continua vivo enquanto a janela de erro esta aberta. Conferir os `.mdmp`.
+
+## Instalada no PC do dono para uso real (2026-12-23 11:55)
+Codigo de `f424cf4` mais a mudanca solta em `tray.rs` (log dos cliques na bandeja), ainda como 0.6.0.
+Copia da anterior ao lado: `lumina.exe.0.6.0-antes-23dez.bak`. Antes de lancar: uso por uns dias, jogo de verdade, outro PC
+e Windows 10, subir a versao, e corrigir `.github/workflows/release.yml` (ainda usa `arcdockwin.exe`).
