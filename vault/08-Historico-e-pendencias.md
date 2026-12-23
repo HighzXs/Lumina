@@ -68,3 +68,9 @@ Cuidado ao testar: caido, o processo continua vivo enquanto a janela de erro est
 Codigo de `f424cf4` mais a mudanca solta em `tray.rs` (log dos cliques na bandeja), ainda como 0.6.0.
 Copia da anterior ao lado: `lumina.exe.0.6.0-antes-23dez.bak`. Antes de lancar: uso por uns dias, jogo de verdade, outro PC
 e Windows 10, subir a versao, e corrigir `.github/workflows/release.yml` (ainda usa `arcdockwin.exe`).
+
+12:20: trocada pelo codigo de `18c88b4` (vidro novo). Copia da anterior: `lumina.exe.antes-vidro-novo.bak`.
+
+Primeiro jogo de verdade (12:28 a 12:31, Roblox, experiencia pesada de GPU): o modo jogo ligou e desligou sozinho, sem
+travada no registro e sem queda do Wallpaper Engine. O dono nao notou problema. Quadros por segundo do jogo nao foram
+medidos. Falta uma partida longa e outros jogos.
