@@ -647,7 +647,7 @@ fn load_thumbs() {
     if THUMBS_BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let shots = thumbnails(320, 180);
         if let Ok(mut t) = THUMBS.lock() {
             *t = Some((key, shots));

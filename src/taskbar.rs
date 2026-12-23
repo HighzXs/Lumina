@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBAR
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, ShowWindow,
+    HWND_TOPMOST, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,6 +29,38 @@ pub fn explorer_tray() -> Option<HWND> {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         if pid != own {
+            return Some(h);
+        }
+        prev = Some(h);
+    }
+    None
+}
+
+/// Roda `f` com a barra do Explorer à frente da nossa Shell_TrayWnd (tray.rs), que volta ao topo no
+/// fim. `SHAppBarMessage` fala com a que estiver na frente; quando é a nossa, neste mesmo processo, o
+/// registro da AppBar chega ao Explorer pelo repasse, mas a posição dela não, e a reserva se perde.
+pub fn direct<R>(f: impl FnOnce() -> R) -> R {
+    let own = own_tray();
+    let put = |after| unsafe {
+        if let Some(own) = own {
+            let _ = SetWindowPos(own, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    };
+    if let Some(explorer) = explorer_tray() {
+        put(explorer);
+    }
+    let r = f();
+    put(HWND_TOPMOST);
+    r
+}
+
+fn own_tray() -> Option<HWND> {
+    let own = unsafe { GetCurrentProcessId() };
+    let mut prev = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, prev, w!("Shell_TrayWnd"), None) } {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == own {
             return Some(h);
         }
         prev = Some(h);

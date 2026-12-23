@@ -77,7 +77,7 @@ pub fn refresh(action: Option<Action>) {
         return;
     }
     let hwnd = crate::topbar::hwnd().0 as isize;
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         unsafe {
             let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             if let Some(a) = action {
@@ -171,7 +171,7 @@ pub fn seek(frac: f64) {
     if SEEKING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| unsafe {
+    crate::bg::spawn(|| unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         loop {
             let Some(f) = SEEK.lock().ok().and_then(|mut s| s.take()) else { break };

@@ -2049,7 +2049,7 @@ impl Panel {
         self.start = Instant::now();
         let hwnd = self.hwnd.0 as isize;
         let total = std::time::Duration::from_secs_f32(self.duration() / 1000.0 + 0.05);
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let begin = Instant::now();
             let h = HWND(hwnd as *mut c_void);
             while begin.elapsed() < total {

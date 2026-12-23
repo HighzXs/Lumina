@@ -1838,7 +1838,7 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_o
             let raw = hwnd.0 as isize;
             // Cedo (a animação inteira dura ~0,2 s); se sair vazia (só fundo, a janela ainda
             // se desenhando), tenta de novo até ~150 ms.
-            std::thread::spawn(move || {
+            crate::bg::spawn(move || {
                 let t0 = Instant::now();
                 std::thread::sleep(std::time::Duration::from_millis(35));
                 let img = loop {
@@ -1948,7 +1948,7 @@ fn cache_later(hwnd: HWND) {
         return;
     }
     let raw = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let h = HWND(raw as *mut c_void);
         unsafe {

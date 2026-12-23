@@ -32,6 +32,8 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 
 ## Barra do topo e paineis
 - `topbar.rs` - a barra por monitor: modulos, relogio, bandeja, bloco de musica/Claude.
+  `TIMER_SCREEN` (0,4 s; 1 s no modo jogo): `follow_fullscreen` esconde a barra atras de app em tela cheia e `keep_reserved` pede de novo a reserva do topo se o Explorer a perdeu.
+- `bg.rs` - cria threads de segundo plano fora da thread do dock. Usar `bg::spawn` no lugar de `std::thread::spawn` em codigo da interface.
 - `panel.rs` (~2700) - sistema de paineis suspensos (widgets, paleta, animacao Bloco ao abrir/fechar).
 - Paineis: `calendar.rs`, `volume.rs`, `wifi.rs`, `bluetooth.rs`, `brightness.rs`, `control.rs` (Central de Controle),
   `perf.rs` (CPU/RAM/GPU), `power.rs`, `keyboard.rs`, `music.rs` + `media.rs` (midia tocando),

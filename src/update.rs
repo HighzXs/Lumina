@@ -118,7 +118,7 @@ pub fn check_now() {
     if matches!(status(), Status::Checking | Status::Downloading) {
         return;
     }
-    std::thread::spawn(check);
+    crate::bg::spawn(check);
 }
 
 fn check() {
@@ -176,7 +176,7 @@ pub fn install() {
     }
     let Some(asset) = ASSET.lock().ok().and_then(|a| a.clone()) else { return };
     set_status(Status::Downloading);
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         if swap(&asset).is_some() {
             notify(1);
         } else {

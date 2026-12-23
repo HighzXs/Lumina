@@ -597,7 +597,7 @@ impl PanelContent for WifiPanel {
                     self.expanded = None;
                 }
                 let hwnd = self.topbar;
-                std::thread::spawn(move || {
+                crate::bg::spawn(move || {
                     let ok = set_radio_wlan(iface, on) || set_radio_winrt(on);
                     post(hwnd, if ok { RADIO } else { RADIO_FAIL }, 0);
                 });

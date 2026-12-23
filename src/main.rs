@@ -3,6 +3,7 @@
 mod animcfg;
 mod apps;
 mod attention;
+mod bg;
 mod colordb;
 mod config;
 mod elevate;
@@ -390,9 +391,11 @@ impl Dock {
             // Dock em repouso (sem o espaço livre do zoom) mais a distância até a borda.
             let h = (self.m.margin + self.m.base + 2.0 * self.m.pad).ceil() as i32;
             abd.rc = RECT { left: b.left, top: b.bottom - h, right: b.right, bottom: b.bottom };
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            abd.rc.top = abd.rc.bottom - h;
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
+            taskbar::direct(|| {
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                abd.rc.top = abd.rc.bottom - h;
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+            });
         }
     }
 
@@ -953,7 +956,7 @@ unsafe extern "system" fn cover_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
 
 /// Tela cheia cobre o monitor inteiro. Uma janela maximizada passa das bordas
 /// invisíveis de redimensionamento, por isso não conta.
-fn covers_monitor(r: RECT, monitor: RECT, zoomed: bool) -> bool {
+pub(crate) fn covers_monitor(r: RECT, monitor: RECT, zoomed: bool) -> bool {
     !zoomed && r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom
 }
 
@@ -2131,6 +2134,7 @@ fn main() -> windows::core::Result<()> {
             return Ok(());
         }
         log::line(&format!("início (versão {})", env!("CARGO_PKG_VERSION")));
+        bg::start();
 
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         register(hinst, w!("LuminaGlass"), Some(glass_proc))?;

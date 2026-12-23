@@ -90,7 +90,7 @@ pub fn refresh() {
     if want == KEY.load(Ordering::Acquire) || failed || BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         match render() {
             Some(shot) => {
                 if let Ok(mut s) = SHOT.lock() {

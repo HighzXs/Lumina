@@ -56,7 +56,7 @@ pub fn refresh() {
         }
     }
     let hwnd = crate::topbar::hwnd().0 as isize;
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let read = with_monitor(|h| {
             let (mut min, mut cur, mut max) = (0, 0, 0);
             (unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } != 0 && max > min).then_some((min, cur, max))
@@ -85,7 +85,7 @@ pub fn set(v: f32) {
     if APPLYING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::bg::spawn(|| {
         loop {
             let t = TARGET.swap(-1, Ordering::AcqRel);
             if t < 0 {

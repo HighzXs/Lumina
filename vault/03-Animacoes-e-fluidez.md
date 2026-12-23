@@ -63,6 +63,11 @@ dock aberto coincidem com uma travada (a de 20,6 s: copia de 21:15:26 a 21:15:50
 dock (avisos e Lixeira, ja tiradas). Gravar 1 GB no disco nao reproduziu. As outras travadas nao tem copia de sombra
 perto. Na proxima, ver a `etapa` no `lumina.log`.
 
+Em 2026-12-23 a etapa apareceu quatro vezes: avisos (1,5 s e 3 s), musica (1,7 s) e Lixeira (0,27 s). As tres so tem em
+comum criar uma thread. Agora quem cria e uma thread fixa (`bg::spawn`); se a criacao demorar mais de 100 ms, o registro
+diz `thread nova levou N ms`. Essa linha e a prova que falta: sem ela, a causa ainda e hipotese. Descartado: o sino (os
+avisos eram `done`) e as opcoes (em memoria).
+
 ## Ideias para o sistema inteiro (se o otimizador quiser)
 - Desligar a animacao nativa de minimizar enquanto a propria roda (`disable_native`/`restore_native`, `MinAnimate`).
 - Padrao "thread de alta prioridade + pacing por vblank + pool fixo" serve para qualquer overlay animado.

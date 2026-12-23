@@ -288,7 +288,7 @@ pub fn refresh(p: Provider, with_tokens: bool) {
         }
         s.busy = true;
     }
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let dir = p.dir();
         let (mut plan, limits) = match p {
             Provider::Claude => fetch_claude(&dir),

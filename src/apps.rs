@@ -428,7 +428,7 @@ fn request_icon(source: &str, size: i32) {
     drop(pending);
     let tx = ICON_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<(String, i32)>();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             }

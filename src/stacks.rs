@@ -126,7 +126,7 @@ fn check_trash() {
     if TRASH_CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::bg::spawn(|| {
         let full = trash_full();
         let changed = TRASH_FULL.swap(full, Ordering::AcqRel) != full;
         TRASH_CHECKING.store(false, Ordering::Release);

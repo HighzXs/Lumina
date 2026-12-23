@@ -40,3 +40,9 @@ Bugs corrigidos: o gancho gravava na pasta antiga (`ArcDockWin`) e dentro da cop
 todas as sessoes (uma apagava o aviso da outra); o Codex nao tinha aviso; sem a API, o % velho ficava na barra mesmo
 depois de renovar. O limite do Codex agora sai dos logs dele (`rate_limits`) quando o login vence.
 Falta: instalar os ganchos (so o dono pode aprovar; nada os instala para outros usuarios) e sair uma release.
+
+## Barra por cima da tela cheia e dos apps (2026-12-23)
+- Tela cheia: a barra so se escondia com o aviso do Explorer (`ABN_FULLSCREENAPP`), que nao veio para uma janela de 1920x1081. Agora ela mesma olha a janela em foco (`fills`) e continua escondida se o foco for para o outro monitor.
+- Topo dos apps coberto: a bandeja falsa (`tray.rs`) fica na frente da do Explorer, e o `SHAppBarMessage` do proprio dock passava por ela. O registro chegava ao Explorer; a posicao nao, embora a resposta fosse "ok". Ao abrir funcionava porque a barra reserva antes de a bandeja existir; qualquer pedido depois disso perdia a reserva. `taskbar::direct` poe a barra do Explorer na frente so durante o pedido (barra e modo barra de tarefas).
+- Rede de seguranca: `keep_reserved` confere a reserva e pede de novo (log `reserva do topo perdida`). Provocado nos dois monitores: volta em 0,6 a 3 s.
+- A 0.6.0 instalada ficou presa ao fechar com um app em tela cheia aberto e so saiu quando ele fechou. Causa nao investigada: fechar o app em tela cheia antes de trocar o dock.

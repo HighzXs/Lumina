@@ -57,7 +57,7 @@ impl Watcher {
         let (jobs, inbox) = channel();
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             for job in inbox {
                 match job {
                     Job::Dismiss(p) => clear(p),

@@ -87,7 +87,7 @@ fn set_dark(dark: bool) {
         }
     }
     // Em outra thread: um app travado não segura a interface.
-    std::thread::spawn(|| unsafe {
+    crate::bg::spawn(|| unsafe {
         let _ = SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,

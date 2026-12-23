@@ -172,7 +172,7 @@ pub fn preload() {
         }
         *last = Some(Instant::now());
     }
-    std::thread::spawn(|| {
+    crate::bg::spawn(|| {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -235,7 +235,7 @@ fn icon_or_request(source: &str, px: i32) -> Option<Pixmap> {
     }
     if !w.2 {
         w.2 = true;
-        std::thread::spawn(load_wanted);
+        crate::bg::spawn(load_wanted);
     }
     None
 }

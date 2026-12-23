@@ -92,6 +92,11 @@ const TIMER_USAGE: usize = 7;
 /// Relê o layout de teclado do app em foco: o Win+Espaço e o Alt+Shift não avisam ninguém.
 const TIMER_KEYBOARD: usize = 8;
 const KEYBOARD_MS: u32 = 400;
+/// Confere a tela cheia e a reserva do topo (ver `follow_fullscreen` e `keep_reserved`). Continua no
+/// modo jogo, mais devagar: é lá que a barra não pode aparecer.
+const TIMER_SCREEN: usize = 11;
+const SCREEN_MS: u32 = 400;
+const SCREEN_PAUSED_MS: u32 = 1000;
 /// Aviso do Claude: animação do bloco crescendo/encolhendo (um quadro por tique).
 const TIMER_ATTN: usize = 9;
 const ATTN_MS: f32 = 320.0;
@@ -307,6 +312,10 @@ struct Bar {
     /// O sistema avisou de um app em tela cheia neste monitor. Ele pode continuar aberto atrás de
     /// outra janela, e aí a barra volta (ver `follow_fullscreen`).
     fs_app: bool,
+    /// A janela que cobre este monitor, vista por nós (o sistema nem sempre avisa).
+    fs_win: HWND,
+    /// Quando pedir de novo a reserva do topo, se o Explorer a perdeu.
+    reserve: Retry,
     clock: String,
     /// Cor do app maximizado logo abaixo (RGB); None = vidro normal.
     app_color: Option<[u8; 3]>,
@@ -416,6 +425,8 @@ impl Bar {
                 tracking: false,
                 fullscreen: false,
                 fs_app: false,
+                fs_win: HWND::default(),
+                reserve: Retry::default(),
                 app_color: None,
                 wall: Vec::new(),
                 wall_since: None,
@@ -529,11 +540,11 @@ impl Bar {
         let mut abd = self.appbar_data();
         let m = self.monitor;
         abd.rc = RECT { left: m.left, top: m.top, right: m.left + w, bottom: m.top + h };
-        unsafe {
+        crate::taskbar::direct(|| unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             abd.rc.bottom = abd.rc.top + h;
             SHAppBarMessage(ABM_SETPOS, &mut abd);
-        }
+        });
         self.rect = RECT { left: abd.rc.left, top: abd.rc.top, right: abd.rc.left + w, bottom: abd.rc.top + h };
         if self.fullscreen {
             return;
@@ -555,23 +566,67 @@ impl Bar {
         self.redraw();
     }
 
-    /// Com um app em tela cheia aberto, a barra só some enquanto a janela em foco neste monitor
-    /// cobre o monitor inteiro: um jogo atrás de um app maximizado não deixa a barra sumida.
+    /// Esconde a barra enquanto um app em tela cheia ocupa este monitor.
+    ///
+    /// Com o aviso do sistema (`fs_app`), só enquanto a janela em foco aqui cobre o monitor: um jogo
+    /// atrás de um app maximizado não deixa a barra sumida. Sem o aviso, vale o que nós vemos: o
+    /// Explorer ignora janelas que não têm o tamanho exato do monitor (jogo de 1920x1081).
     fn follow_fullscreen(&mut self) {
-        if !self.fs_app {
-            return;
+        let on = self.sees_fullscreen();
+        if self.fs_app {
+            unsafe {
+                let fg = GetForegroundWindow();
+                if fg.is_invalid() || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != self.hmon {
+                    return;
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(fg, &mut r).is_err() {
+                    return;
+                }
+                self.set_fullscreen(crate::covers_monitor(r, self.monitor, false));
+            }
+        } else {
+            self.set_fullscreen(on);
         }
+    }
+
+    /// Uma janela em tela cheia ocupa este monitor? Com o foco em outro monitor vale a última vista
+    /// aqui, enquanto ela continuar cobrindo a tela (jogo num monitor, outro app no segundo).
+    fn sees_fullscreen(&mut self) -> bool {
         unsafe {
             let fg = GetForegroundWindow();
-            if fg.is_invalid() || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != self.hmon {
-                return;
+            if !fg.is_invalid() && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == self.hmon {
+                self.fs_win = fg;
             }
-            let mut r = RECT::default();
-            if GetWindowRect(fg, &mut r).is_err() {
-                return;
+        }
+        if !self.fs_win.is_invalid() && !fills(self.fs_win, self.monitor) {
+            self.fs_win = HWND::default();
+        }
+        !self.fs_win.is_invalid()
+    }
+
+    /// O Explorer às vezes esquece a posição da barra (visto no segundo monitor): a área de trabalho
+    /// volta a ocupar a tela toda e a barra cobre o topo dos apps maximizados. Pede a reserva de novo.
+    fn keep_reserved(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !unsafe { GetMonitorInfoW(self.hmon, &mut mi) }.as_bool() {
+            return;
+        }
+        let lost = mi.rcWork.top < self.rect.bottom;
+        if !lost && self.reserve.tries > 0 {
+            crate::log::line(&format!("barra: reserva do topo de volta no monitor em x={}", self.monitor.left));
+        }
+        if self.reserve.due(lost, Instant::now()) {
+            if self.reserve.tries == 1 {
+                crate::log::line(&format!("barra: reserva do topo perdida no monitor em x={}; pedindo de novo", self.monitor.left));
             }
-            let m = self.monitor;
-            self.set_fullscreen(r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom);
+            // Sem efeito se o Explorer ainda conhece a barra e só perdeu a posição.
+            let mut abd = self.appbar_data();
+            unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+            self.place();
         }
     }
 
@@ -1265,6 +1320,72 @@ pub fn panel_visibility_changed() {
     for_bars(|b| b.redraw());
 }
 
+/// Espera entre os pedidos da reserva: o primeiro só depois de [`Retry::FIRST`] (o Explorer demora a
+/// aplicar uma reserva nova) e cada um com o dobro da espera do anterior, até [`Retry::MAX`].
+#[derive(Default)]
+struct Retry {
+    next: Option<Instant>,
+    tries: u32,
+}
+
+impl Retry {
+    const FIRST: Duration = Duration::from_secs(2);
+    const MAX: Duration = Duration::from_secs(60);
+
+    /// É hora de pedir? `lost`: a reserva não está lá agora.
+    fn due(&mut self, lost: bool, now: Instant) -> bool {
+        if !lost {
+            *self = Self::default();
+            return false;
+        }
+        let next = *self.next.get_or_insert(now + Self::FIRST);
+        if now < next {
+            return false;
+        }
+        self.tries += 1;
+        self.next = Some(now + (Self::FIRST * 2u32.pow(self.tries.min(6))).min(Self::MAX));
+        true
+    }
+}
+
+/// A janela é um app em tela cheia no monitor `m`? Ficam de fora as nossas, a área de trabalho e as
+/// do próprio Windows que também cobrem a tela (Iniciar, pesquisa, troca de janelas).
+fn fills(hwnd: HWND, m: RECT) -> bool {
+    unsafe {
+        let mut r = RECT::default();
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut r).is_err()
+            || !crate::covers_monitor(r, m, IsZoomed(hwnd).as_bool())
+        {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        !shell_class(&String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+/// Classe de janela do Windows que cobre o monitor sem ser um app em tela cheia.
+fn shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+    )
+}
+
 /// Barra da janela `hwnd`.
 fn with_bar<R>(hwnd: HWND, f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
     // try_borrow_mut: chamadas do Windows podem reentrar no wndproc.
@@ -1329,7 +1450,9 @@ fn update_attention() {
     for (m, p) in ASKERS {
         watch[p.idx()] = config::module_on(m);
     }
+    stall::step("avisos: última leitura");
     let waits = crate::waiting::poll(watch);
+    stall::step("avisos: sino e animação");
     for (_, p) in ASKERS {
         let wait = waits[p.idx()];
         on[p.idx()] = wait.is_some();
@@ -1861,7 +1984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TIMER_CLOCK => update_clock(),
                     // Animação de janela na tela: o que é periódico espera o próximo tique (cada
                     // um custa milissegundos que faltariam ao quadro).
-                    TIMER_STATS | TIMER_USAGE | TIMER_KEYBOARD | TIMER_MUSIC if crate::minimize::busy() => {}
+                    TIMER_STATS | TIMER_USAGE | TIMER_KEYBOARD | TIMER_MUSIC | TIMER_SCREEN if crate::minimize::busy() => {}
                     TIMER_STATS => {
                         stall::step("CPU e memória");
                         update_stats();
@@ -1876,10 +1999,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TIMER_KEYBOARD => {
                         stall::step("teclado");
                         update_keyboard();
-                        stall::step("avisos do Claude e do Codex");
+                        stall::step("avisos: opções");
                         update_attention();
+                    }
+                    TIMER_SCREEN => {
                         stall::step("tela cheia");
                         for_bars(|b| b.follow_fullscreen());
+                        stall::step("reserva do topo");
+                        for_bars(|b| b.keep_reserved());
                     }
                     TIMER_ATTN => attention_tick(),
                     TIMER_MUSIC => music_tick(hwnd),
@@ -1946,8 +2073,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     ABN_FULLSCREENAPP => {
+                        // O aviso também vem quando o foco vai para o outro monitor com o jogo aberto.
                         b.fs_app = false;
-                        b.set_fullscreen(false);
+                        b.follow_fullscreen();
                     }
                     _ => {}
                 });
@@ -2177,6 +2305,7 @@ pub fn create() {
         SetTimer(Some(hwnd), TIMER_USAGE, crate::usage::REFRESH_MS, None);
         update_usage();
         SetTimer(Some(hwnd), TIMER_KEYBOARD, KEYBOARD_MS, None);
+        SetTimer(Some(hwnd), TIMER_SCREEN, SCREEN_MS, None);
         update_keyboard();
         poll_music();
         update_battery();
@@ -2212,7 +2341,8 @@ fn unhook_windows() {
 }
 
 /// Modo jogo: a barra para de ler CPU/RAM, música, uso, teclado e cor do app e tira os ganchos de
-/// janela. O relógio continua, e ela segue saindo da frente da tela cheia (aviso da AppBar).
+/// janela. O relógio continua, e ela segue saindo da frente da tela cheia
+/// (`TIMER_SCREEN`).
 pub fn set_paused(on: bool) {
     if !active() || PAUSED.replace(on) == on {
         return;
@@ -2224,6 +2354,7 @@ pub fn set_paused(on: bool) {
             for timer in [TIMER_STATS, TIMER_USAGE, TIMER_KEYBOARD, TIMER_MUSIC] {
                 let _ = KillTimer(Some(hwnd), timer);
             }
+            SetTimer(Some(hwnd), TIMER_SCREEN, SCREEN_PAUSED_MS, None);
         }
         for_bars(|b| unsafe {
             b.tint_queued = false;
@@ -2236,6 +2367,7 @@ pub fn set_paused(on: bool) {
             SetTimer(Some(hwnd), TIMER_STATS, STATS_MS, None);
             SetTimer(Some(hwnd), TIMER_USAGE, crate::usage::REFRESH_MS, None);
             SetTimer(Some(hwnd), TIMER_KEYBOARD, KEYBOARD_MS, None);
+            SetTimer(Some(hwnd), TIMER_SCREEN, SCREEN_MS, None);
         }
         update_usage();
         update_keyboard();
@@ -2301,5 +2433,39 @@ unsafe extern "system" fn on_window_event(
     // Cada app tem o próprio layout: a sigla acompanha a troca de app na hora.
     if event == EVENT_SYSTEM_FOREGROUND {
         update_keyboard();
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    fn janelas_do_windows_nao_contam_como_tela_cheia() {
+        assert!(shell_class("Progman"));
+        assert!(shell_class("Windows.UI.Core.CoreWindow"), "Iniciar e pesquisa cobrem o monitor");
+        assert!(!shell_class("pygame"));
+        assert!(!shell_class("ApplicationFrameWindow"), "jogo da Store");
+    }
+
+    #[test]
+    fn jogo_um_pixel_maior_que_o_monitor_conta() {
+        let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(crate::covers_monitor(RECT { bottom: 1081, ..m }, m, false));
+    }
+
+    #[test]
+    fn reserva_perdida_e_pedida_de_novo_cada_vez_mais_devagar() {
+        let (mut r, t) = (Retry::default(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        assert!(!r.due(false, t));
+        assert!(!r.due(true, t), "o Explorer ainda pode estar aplicando");
+        assert!(r.due(true, at(2)));
+        assert!(!r.due(true, at(5)));
+        assert!(r.due(true, at(6)));
+        let asked = (7..607).filter(|&s| r.due(true, at(s))).count();
+        assert!((9..=13).contains(&asked), "{asked} pedidos em 10 min");
+        assert!(!r.due(false, at(700)));
+        assert_eq!(r.tries, 0, "voltou: a próxima perda começa do zero");
     }
 }

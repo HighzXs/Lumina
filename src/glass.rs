@@ -468,7 +468,7 @@ impl Inner {
             glass: !lens || self.own.borrow().shown != Some(Mode::Live),
             seen: self.seen.get(),
         };
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let shot = capture_blur(r, want);
             if let Ok(mut j) = job.lock() {
                 *j = Some(shot);
