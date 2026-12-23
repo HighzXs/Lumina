@@ -49,8 +49,19 @@ Tudo que espera outro programa, o disco ou o compositor sai da thread do dock (e
 - Foto do desfoque proprio: ver [[04-Vidro-e-desfoque]].
 - Repasse de icones da bandeja ao Explorer: `tray::forward_later`. Ainda sincrono: AppBar e outras
   mensagens que o app espera resposta (`tray::forward`, ate 1 s; visto 50-100 ms no registro).
+- Avisos do Claude/Codex (`waiting::poll`): a barra perguntava a cada 0,4 s lendo a pasta e os arquivos; agora
+  uma thread le e a barra recebe a ultima resposta (vale na pergunta seguinte, +0,4 s).
+- Lixeira (`stacks::check_trash`): `SHQueryRecycleBin` levava 9 ms em geral e ate 70; se mudou, chega
+  `stacks::WM_TRASH_STATE`.
 - `stall.rs` registra no `lumina.log` o que passar de 100 ms ("lento: ...") e congelamento > 1 s ("TRAVOU").
+  Diz o timer e a etapa mais demorada: quem faz varias coisas numa mensagem marca com `stall::step("nome")`.
   Menu aberto/arrastar nao conta: a vigia cutuca a janela com WM_NULL e, se responde, e laco proprio.
+
+### Travadas de 2026-12-21/22 (causa ainda nao provada)
+Registro: travadas de 1,3 a 20,6 s em timers da barra e do dock. As 4 copias de sombra do Windows (VSS) feitas com o
+dock aberto coincidem com uma travada (a de 20,6 s: copia de 21:15:26 a 21:15:50). Suspeita: leitura de disco na thread do
+dock (avisos e Lixeira, ja tiradas). Gravar 1 GB no disco nao reproduziu. As outras travadas nao tem copia de sombra
+perto. Na proxima, ver a `etapa` no `lumina.log`.
 
 ## Ideias para o sistema inteiro (se o otimizador quiser)
 - Desligar a animacao nativa de minimizar enquanto a propria roda (`disable_native`/`restore_native`, `MinAnimate`).

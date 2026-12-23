@@ -43,6 +43,7 @@ use windows_numerics::Vector2;
 use crate::config::{self, Module};
 use crate::glass;
 use crate::panel::{self, PanelContent};
+use crate::stall;
 use crate::status::{self, Audio};
 use crate::usage::Provider;
 
@@ -446,6 +447,7 @@ impl Bar {
             return;
         }
         let mut next = 0;
+        stall::step("cor da barra: janelas");
         let hidden = panel::any_open() || self.fullscreen;
         let below = if hidden { crate::tint::Below::Window } else { crate::tint::below(self.rect) };
         let color = if hidden {
@@ -454,12 +456,15 @@ impl Bar {
             self.app_color
         } else if let crate::tint::Below::Maximized(win) = below {
             self.wall_since = None;
+            stall::step("cor da barra: app e banco de cores");
             let key = crate::tint::app_key(win);
             if let Some(c) = key.as_deref().and_then(crate::colordb::get) {
                 self.tint_pending = None;
                 Some(c)
             } else {
+                stall::step("cor da barra: ler a tela");
                 let c = crate::tint::read(self.rect);
+                stall::step("cor da barra: gravar a cor");
                 match (key, c) {
                     (Some(k), Some(c)) => {
                         if self.tint_pending.as_ref().is_some_and(|(pk, pc)| *pk == k && *pc == c) {
@@ -490,6 +495,7 @@ impl Bar {
                     if settling {
                         next = TINT_CONFIRM_MS;
                     }
+                    stall::step("cor da barra: ler o fundo da tela");
                     if let Some(l) = crate::tint::wallpaper_luma(self.rect, LUMA_BUCKET)
                         && l != self.wall
                     {
@@ -512,6 +518,7 @@ impl Bar {
             }
         }
         if color != self.app_color {
+            stall::step("cor da barra: desenho");
             self.app_color = color;
             self.redraw();
         }
@@ -1318,8 +1325,13 @@ fn attn_ease(p: Provider) -> f32 {
 fn update_attention() {
     let (mut on, mut need) = ([false; 2], ATTN_NEED.get());
     let mut chime = false;
+    let mut watch = [false; 2];
     for (m, p) in ASKERS {
-        let wait = config::module_on(m).then(|| crate::waiting::waiting(p)).flatten();
+        watch[p.idx()] = config::module_on(m);
+    }
+    let waits = crate::waiting::poll(watch);
+    for (_, p) in ASKERS {
+        let wait = waits[p.idx()];
         on[p.idx()] = wait.is_some();
         // O texto só muda enquanto há pedido (na saída ele fica como estava).
         if let Some(w) = wait {
@@ -1851,15 +1863,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // um custa milissegundos que faltariam ao quadro).
                     TIMER_STATS | TIMER_USAGE | TIMER_KEYBOARD | TIMER_MUSIC if crate::minimize::busy() => {}
                     TIMER_STATS => {
+                        stall::step("CPU e memória");
                         update_stats();
+                        stall::step("bateria");
                         update_battery();
+                        stall::step("música");
                         poll_music();
+                        stall::step("painel aberto");
                         panel::notify(crate::control::TICK, 0);
                     }
                     TIMER_USAGE => update_usage(),
                     TIMER_KEYBOARD => {
+                        stall::step("teclado");
                         update_keyboard();
+                        stall::step("avisos do Claude e do Codex");
                         update_attention();
+                        stall::step("tela cheia");
                         for_bars(|b| b.follow_fullscreen());
                     }
                     TIMER_ATTN => attention_tick(),

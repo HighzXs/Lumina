@@ -4,6 +4,7 @@
 
 use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use tiny_skia::Pixmap;
@@ -33,6 +34,12 @@ const THEME: &str = r"C:\Icones\MacTahoe\sistema";
 /// A Lixeira na pasta do shell (ícone de reserva e abrir).
 const TRASH_SHELL: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
+/// A Lixeira passou de vazia para cheia ou o contrário (postada para a janela do dock).
+pub const WM_TRASH_STATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 99;
+/// Última resposta da Lixeira, e se há uma consulta em andamento.
+static TRASH_FULL: AtomicBool = AtomicBool::new(false);
+static TRASH_CHECKING: AtomicBool = AtomicBool::new(false);
+
 pub struct Stacks {
     /// Downloads e Lixeira, nessa ordem.
     pub items: Vec<App>,
@@ -51,6 +58,7 @@ impl Stacks {
             sep_after: false,
         };
         let mut s = Self { items: vec![item(DOWNLOADS), item(TRASH)], trash_full: trash_full(), icon_size };
+        TRASH_FULL.store(s.trash_full, Ordering::Release);
         s.reload_icons();
         s
     }
@@ -63,10 +71,15 @@ impl Stacks {
     }
 
     /// Lixeira mudou de vazia para cheia (ou o contrário), ou os ícones do tema mudaram.
-    /// `trash`: consultar a Lixeira (~0,5 ms; só quando o shell avisou ou na varredura).
+    /// `trash`: consultar a Lixeira (só quando o shell avisou ou na varredura). A consulta sai noutra
+    /// thread (medido: 9 ms em geral, até 70; com o disco parado, segundos); se mudou, chega
+    /// [`WM_TRASH_STATE`].
     /// Retorna true se precisa redesenhar.
     pub fn refresh(&mut self, icons_changed: bool, trash: bool) -> bool {
-        let full = if trash { trash_full() } else { self.trash_full };
+        if trash {
+            check_trash();
+        }
+        let full = TRASH_FULL.load(Ordering::Acquire);
         if full == self.trash_full && !icons_changed {
             return false;
         }
@@ -104,6 +117,27 @@ pub fn trash_notified(wp: usize, lp: isize) {
             let _ = SHChangeNotification_Unlock(lock);
         }
     }
+}
+
+/// Consulta a Lixeira noutra thread (uma de cada vez).
+fn check_trash() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    if TRASH_CHECKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let full = trash_full();
+        let changed = TRASH_FULL.swap(full, Ordering::AcqRel) != full;
+        TRASH_CHECKING.store(false, Ordering::Release);
+        if changed {
+            unsafe {
+                if let Ok(dock) = FindWindowW(windows::core::w!("Lumina"), None) {
+                    let _ = PostMessageW(Some(dock), WM_TRASH_STATE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
 }
 
 fn trash_full() -> bool {
@@ -167,7 +201,7 @@ pub fn context_menu(hwnd: HWND, source: &str, anchor: POINT) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, &open);
         if source == TRASH {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let flags = if trash_full() { MF_STRING } else { MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_GRAYED };
+            let flags = if TRASH_FULL.load(Ordering::Acquire) { MF_STRING } else { MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_GRAYED };
             let empty = HSTRING::from(crate::i18n::tr("Esvaziar Lixeira"));
             let _ = AppendMenuW(menu, flags, MENU_EMPTY, &empty);
         }

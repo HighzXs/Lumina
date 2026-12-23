@@ -7,8 +7,12 @@
 //! abriu fica "rodando" até fecharem. Para não contar isso como lento, a vigia cutuca a janela do
 //! dock (WM_NULL com prazo): respondeu, a thread está viva atendendo noutro laço.
 //!
+//! Quem faz várias coisas numa mensagem só (os timers) marca cada etapa com [`step`], e o registro
+//! diz em qual delas o tempo foi embora.
+//!
 //! Custa duas leituras de relógio por mensagem; nada roda enquanto o dock está parado.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -26,7 +30,37 @@ static MSG: AtomicU32 = AtomicU32::new(0);
 static REPORTED: AtomicBool = AtomicBool::new(false);
 /// A thread respondeu à cutucada durante a mensagem atual (laço próprio, não travada).
 static ALIVE: AtomicBool = AtomicBool::new(false);
+/// Etapas da mensagem atual.
+static STEPS: Mutex<Steps> = Mutex::new(Steps::NONE);
 static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// A etapa atual e a mais demorada até agora.
+struct Steps {
+    now: &'static str,
+    since: u64,
+    worst: (&'static str, u64),
+}
+
+impl Steps {
+    const NONE: Self = Self { now: "", since: 0, worst: ("", 0) };
+
+    /// Começa a etapa `name` em `at`, fechando a anterior.
+    fn next(&mut self, name: &'static str, at: u64) {
+        let took = at.saturating_sub(self.since);
+        if !self.now.is_empty() && took >= self.worst.1 {
+            self.worst = (self.now, took);
+        }
+        self.now = name;
+        self.since = at;
+    }
+}
+
+/// Começa uma etapa da mensagem atual (só na thread do dock).
+pub fn step(name: &'static str) {
+    if let Ok(mut s) = STEPS.lock() {
+        s.next(name, now_ms());
+    }
+}
 
 fn now_ms() -> u64 {
     ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
@@ -55,9 +89,11 @@ pub fn start() {
             }
             let held = now_ms().saturating_sub(since);
             if held >= STUCK_MS && BUSY_SINCE.load(Ordering::Acquire) == since && !REPORTED.swap(true, Ordering::AcqRel) {
+                let step = STEPS.lock().map(|s| s.now).unwrap_or("");
                 crate::log::line(&format!(
-                    "TRAVOU: o dock está há {held} ms sem responder (mensagem {:#x})",
-                    MSG.load(Ordering::Acquire)
+                    "TRAVOU: o dock está há {held} ms sem responder (mensagem {:#x}, etapa: {})",
+                    MSG.load(Ordering::Acquire),
+                    if step.is_empty() { "?" } else { step }
                 ));
             }
         }
@@ -83,12 +119,16 @@ pub fn begin(msg: u32) -> u64 {
     }
     MSG.store(msg, Ordering::Release);
     ALIVE.store(false, Ordering::Release);
+    if let Ok(mut s) = STEPS.lock() {
+        *s = Steps::NONE;
+    }
     BUSY_SINCE.store(at, Ordering::Release);
     at
 }
 
-/// Fim da mensagem que começou em `at`; lenta, vai para o registro com a janela que a recebeu.
-pub fn end(at: u64, msg: u32, hwnd: Option<HWND>) {
+/// Fim da mensagem que começou em `at`; lenta, vai para o registro com a janela que a recebeu, o
+/// `wparam` (nos timers, qual deles) e a etapa mais demorada.
+pub fn end(at: u64, msg: u32, wparam: usize, hwnd: Option<HWND>) {
     if at == 0 {
         return;
     }
@@ -98,11 +138,19 @@ pub fn end(at: u64, msg: u32, hwnd: Option<HWND>) {
     if (took < SLOW_MS || ALIVE.load(Ordering::Acquire)) && !stuck {
         return;
     }
-    let what = if msg == 0 { "quadro da animação".to_string() } else { format!("mensagem {msg:#x} em {}", class(hwnd)) };
+    let what = if msg == 0 { "quadro da animação".to_string() } else { format!("mensagem {msg:#x} ({wparam}) em {}", class(hwnd)) };
+    let worst = STEPS
+        .lock()
+        .map(|mut s| {
+            s.next("", now_ms());
+            s.worst
+        })
+        .unwrap_or(("", 0));
+    let worst = if worst.0.is_empty() { String::new() } else { format!("; mais demorado: {} ({} ms)", worst.0, worst.1) };
     if stuck {
-        crate::log::line(&format!("TRAVOU e voltou: {what} levou {took} ms"));
+        crate::log::line(&format!("TRAVOU e voltou: {what} levou {took} ms{worst}"));
     } else {
-        crate::log::line(&format!("lento: {what} levou {took} ms"));
+        crate::log::line(&format!("lento: {what} levou {took} ms{worst}"));
     }
 }
 
@@ -111,4 +159,19 @@ fn class(hwnd: Option<HWND>) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diz_a_etapa_mais_demorada() {
+        let mut s = Steps::NONE;
+        s.next("rápida", 100);
+        s.next("travada", 105);
+        s.next("outra", 3105);
+        s.next("", 3110);
+        assert_eq!(s.worst, ("travada", 3000));
+    }
 }

@@ -436,13 +436,16 @@ impl Dock {
         if self.drag.busy() {
             return false;
         }
+        stall::step("ícones trocados");
         let mtime = icons_mtime();
         let icons_changed = mtime != self.icons_mtime;
         if icons_changed {
             self.icons_mtime = mtime;
             apps::reload_icons(&mut self.apps, self.icon_size);
         }
+        stall::step("Lixeira");
         let stacks = self.stacks.refresh(icons_changed, trash);
+        stall::step("lista de apps");
         (apps && apps::refresh(&mut self.apps, self.icon_size)) || icons_changed || stacks
     }
 
@@ -484,6 +487,7 @@ impl Dock {
         let fg = HWND(LAST_FG.load(Ordering::Relaxed) as *mut c_void);
         let focus = self.apps.iter().position(|a| a.windows.contains(&fg));
         let items: Vec<&App> = self.apps.iter().chain(visible_stacks(&self.stacks.items)).collect();
+        stall::step("desenho do dock");
         match self.glass_fx.as_ref().and_then(|fx| fx.lens()) {
             Some(back) => {
                 let origin = (self.pos.x, self.pos.y + self.offset());
@@ -505,7 +509,9 @@ impl Dock {
                 render::draw(&mut self.pixmap, &slots, &seps, &items, &self.m, &self.theme, self.hover, focus, self.animating);
             }
         }
+        stall::step("vidro");
         self.update_glass(render::box_rect(&slots, &self.m, self.pixmap.height() as f32));
+        stall::step("mandar a imagem para a tela");
 
         // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado.
         let src = self.pixmap.data();
@@ -1704,6 +1710,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_docks(|dock| dock.trash_dirty = true);
                 LRESULT(0)
             }
+            stacks::WM_TRASH_STATE => {
+                with_docks(|dock| {
+                    if dock.stacks.refresh(false, false) {
+                        dock.redraw();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_LAUNCHER => {
                 launcher::toggle();
                 LRESULT(0)
@@ -1823,6 +1837,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(0);
                 }
                 if wp.0 == TIMER_GAME {
+                    stall::step("modo jogo");
                     if gamemode::tick() {
                         apply_game();
                     }
@@ -1841,13 +1856,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     topbar::language_changed();
                 }
                 with_dock(hwnd, |d| match wp.0 {
-                    TIMER_EDGE => d.edge_tick(),
+                    TIMER_EDGE => {
+                        stall::step("borda da tela");
+                        d.edge_tick()
+                    }
                     TIMER_GLASS => {
                         let _ = KillTimer(Some(d.hwnd), TIMER_GLASS);
                         d.nudge_glass();
                     },
                     TIMER_REFRESH => {
                         if d.primary {
+                            stall::step("esconder a barra do Windows");
                             taskbar::ensure_hidden();
                             // Plano de fundo, telas ou ajustes do vidro mudaram: foto nova.
                             if glass::mode() == glass::Mode::Still {
@@ -2197,11 +2216,11 @@ fn main() -> windows::core::Result<()> {
                     let at = stall::begin(msg.message);
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-                    stall::end(at, msg.message, Some(msg.hwnd));
+                    stall::end(at, msg.message, msg.wParam.0, Some(msg.hwnd));
                 }
                 let at = stall::begin(0);
                 step_docks();
-                stall::end(at, 0, None);
+                stall::end(at, 0, 0, None);
                 minimize::wait_frame();
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -2210,7 +2229,7 @@ fn main() -> windows::core::Result<()> {
                 let at = stall::begin(msg.message);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-                stall::end(at, msg.message, Some(msg.hwnd));
+                stall::end(at, msg.message, msg.wParam.0, Some(msg.hwnd));
             }
         }
         teardown();
