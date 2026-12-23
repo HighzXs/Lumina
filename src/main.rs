@@ -358,6 +358,10 @@ impl Dock {
         self.appbar_sync();
         self.edge_tick();
         self.redraw();
+        // O vidro no mesmo lugar não pede foto nova; o Liquid Glass recém-ligado precisa de uma.
+        if let Some(fx) = &self.glass_fx {
+            fx.refresh();
+        }
     }
 
     /// Modo barra de tarefas: reserva a faixa de baixo do monitor até o topo do dock em

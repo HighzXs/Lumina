@@ -92,7 +92,8 @@ real: sem vinco nem risco). Entre as pontas a borda e reta, entao a conta e por 
   guardados em `Dock::front`).
 - `glass_blur` = 0 deixa o vidro limpo, com a distorcao mais visivel; perto de 100 ela quase some.
 
-Medido (mouse simulado rapido): ~58 quadros/s com e sem lente. CPU com o dock visivel e o mouse parado, em % de um
+Medido (mouse simulado rapido, 60 Hz): 58 quadros/s sem lente, 56,5-57,6 com a lente ao vivo e 55,6 com a do
+plano de fundo; quadros atrasados 7-8 -> 8-12 em ~170; desenho p95 8-9 -> 12-15 ms. CPU com o dock visivel e o mouse parado, em % de um
 nucleo: 0,9 sem lente; 2,5 com o fundo parado; ~21 com tudo mudando atras (video).
 
 **Paineis e barra do topo:** ainda so pintura (`glass_sheen`, `liquid_sheen`).
