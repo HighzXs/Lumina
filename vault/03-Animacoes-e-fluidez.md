@@ -65,7 +65,9 @@ perto. Na proxima, ver a `etapa` no `lumina.log`.
 
 Em 2026-12-23 a etapa apareceu quatro vezes: avisos (1,5 s e 3 s), musica (1,7 s) e Lixeira (0,27 s). As tres so tem em
 comum criar uma thread. Agora quem cria e uma thread fixa (`bg::spawn`); se a criacao demorar mais de 100 ms, o registro
-diz `thread nova levou N ms`. Essa linha e a prova que falta: sem ela, a causa ainda e hipotese. Descartado: o sino (os
+diz `thread nova levou N ms`. Confirmado em 2026-12-23 08:31:50, logo depois
+de abrir: `thread nova levou 982 ms`, sem travar o dock. Por que o Windows demora a criar a thread nao se sabe, nem se
+as travadas antigas, sem etapa no registro, tinham a mesma causa. Descartado: o sino (os
 avisos eram `done`) e as opcoes (em memoria).
 
 ## Ideias para o sistema inteiro (se o otimizador quiser)
