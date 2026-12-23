@@ -46,3 +46,10 @@ Falta: instalar os ganchos (so o dono pode aprovar; nada os instala para outros 
 - Topo dos apps coberto: a bandeja falsa (`tray.rs`) fica na frente da do Explorer, e o `SHAppBarMessage` do proprio dock passava por ela. O registro chegava ao Explorer; a posicao nao, embora a resposta fosse "ok". Ao abrir funcionava porque a barra reserva antes de a bandeja existir; qualquer pedido depois disso perdia a reserva. `taskbar::direct` poe a barra do Explorer na frente so durante o pedido (barra e modo barra de tarefas).
 - Rede de seguranca: `keep_reserved` confere a reserva e pede de novo (log `reserva do topo perdida`). Provocado nos dois monitores: volta em 0,6 a 3 s.
 - A 0.6.0 instalada ficou presa ao fechar com um app em tela cheia aberto e so saiu quando ele fechou. Causa nao investigada: fechar o app em tela cheia antes de trocar o dock.
+
+## Wallpaper Engine cai quando o dock abre (aberto, 2026-12-23)
+As duas quedas do `wallpaper64.exe` que o registro do dock cobre foram ate 2 s depois de o dock abrir: 22/12 00:46:19 (dock
+00:46:18) e 23/12 08:54:17 (dock 08:54:16). Nem toda abertura derruba (23/12 08:31, 08:47 e 08:48 nao). A falha e
+em `cloneextensions64.dll_unloaded`: o programa executa uma DLL dele que ja descarregou. Suspeita: o aviso
+`TaskbarCreated` que o `tray.rs` manda a todos ao abrir e fechar (e repete pouco depois), que o Wallpaper Engine
+trata como reinicio do Explorer. Nao corrigido nem provado.

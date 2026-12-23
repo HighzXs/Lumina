@@ -102,6 +102,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use windows_numerics::Vector2;
 
 use crate::glass;
+use crate::lens::{self, Backdrop, Glaze, Plate};
 use crate::topbar::rounded_rect;
 
 // Parte da API ainda sem uso: é para os painéis das próximas ondas (Wi‑Fi, Bluetooth).
@@ -227,8 +228,66 @@ pub struct Item {
 }
 
 /// O que define o fundo do painel: tamanho do bitmap, vidro, cores e sombra.
-/// Tamanho, painel "liquid", tinta, borda, sombra e o acabamento Liquid Glass das Configurações.
-type BgKey = (i32, i32, bool, [u8; 4], [u8; 4], u8, bool);
+/// Tamanho, painel "liquid", tinta, borda, sombra, o acabamento Liquid Glass das Configurações e a
+/// tinta da lente.
+type BgKey = (i32, i32, bool, [u8; 4], [u8; 4], u8, bool, [u8; 4]);
+
+/// Fundo já desenhado de um painel, para o hover e os controles não o refazerem.
+struct Drawn {
+    key: BgKey,
+    /// Com a lente: a imagem usada (guardada, para o endereço não ser reaproveitado), o canto do
+    /// painel na tela e os cartões, que são placas de vidro desenhadas junto com o fundo.
+    lens: Option<(std::sync::Arc<Backdrop>, (i32, i32), Vec<[f32; 4]>)>,
+    /// Só a sombra, sem a lente: com algo se mexendo atrás, é o que não precisa ser refeito a cada foto.
+    shade: Vec<u8>,
+    px: Vec<u8>,
+}
+
+/// Largura da borda curva do vidro do painel e dos cartões dele (px antes da escala).
+const BEZEL: f32 = 28.0;
+const CARD_BEZEL: f32 = 16.0;
+
+/// `top` sobre `under` (RGBA sem pré-multiplicar): uma tinta só com o efeito das duas.
+fn over(under: [u8; 4], top: [u8; 4]) -> [u8; 4] {
+    let (a, b) = (under[3] as f32 / 255.0, top[3] as f32 / 255.0);
+    let all = b + a * (1.0 - b);
+    if all <= 0.0 {
+        return [0; 4];
+    }
+    let c = |i: usize| ((top[i] as f32 * b + under[i] as f32 * a * (1.0 - b)) / all).round() as u8;
+    [c(0), c(1), c(2), (all * 255.0).round() as u8]
+}
+
+/// O vidro de verdade do painel (`rect`: x, y, largura e altura em `pm`) e, por cima, uma placa menor
+/// para cada cartão (panel-local). `origin`: canto de `pm` na tela.
+#[allow(clippy::too_many_arguments)]
+fn glaze(pm: &mut PixmapMut, rect: [i32; 4], radius: f32, s: f32, origin: (i32, i32), clear: &Backdrop, frost: &Backdrop, pal: &Palette, cards: &[[f32; 4]]) {
+    let [l, t, w, h] = rect;
+    let light = crate::light_theme();
+    let base = Glaze { back: clear, frost: Some(frost), tint: pal.glass, light, bezel: Some(BEZEL * s), bgra: true };
+    lens::pane(pm, &Plate { l, t, r: l + w, b: t + h, radius }, origin, &base);
+    let card = Glaze { tint: over(pal.glass, pal.card), bezel: Some(CARD_BEZEL * s), ..base };
+    for &[x, y, cw, ch] in cards {
+        let (x, y) = (l + x.round() as i32, t + y.round() as i32);
+        lens::pane(pm, &Plate { l: x, t: y, r: x + cw.round() as i32, b: y + ch.round() as i32, radius: CARD_RADIUS * s }, origin, &card);
+    }
+}
+
+/// Retângulo de cada cartão de um [`Widget::Cards`] que começa em `y`, num painel de largura `w`.
+fn card_rects(cards: &[Card], y: f32, w: f32, s: f32) -> Vec<[f32; 4]> {
+    let (pad, gap, ch) = (CARD_PAD * s, CARD_GAP * s, CARD_H * s);
+    let cw = (w - 2.0 * pad - gap) / 2.0;
+    let place = |(card, &(col, row)): (&Card, &(usize, usize))| {
+        let (sc, sr) = card.span();
+        [
+            pad + col as f32 * (cw + gap),
+            y + pad + row as f32 * (ch + gap),
+            sc as f32 * cw + (sc - 1) as f32 * gap,
+            sr as f32 * ch + (sr - 1) as f32 * gap,
+        ]
+    };
+    cards.iter().zip(&pack(cards).0).map(place).collect()
+}
 
 /// Fundo do painel: sombra, forma (vidro) e borda. `m`/`mt`: margens da sombra.
 struct Background {
@@ -942,7 +1001,7 @@ struct Panel {
     glass_fx: Option<glass::Glass>,
     /// Fundo já desenhado (sombra, forma e borda) e a chave de quando foi feito: só muda com o
     /// tamanho ou o tema, e desenhar a sombra é o mais caro do redesenho.
-    bg_cache: Option<(BgKey, Vec<u8>)>,
+    bg_cache: Option<Drawn>,
     /// Janela que estava em primeiro plano antes de abrir (volta para ela no Esc).
     prev_fg: HWND,
     item: RECT,
@@ -1052,7 +1111,7 @@ impl Panel {
             };
             let radius = if content.liquid() { LIQUID_RADIUS } else { RADIUS };
             let rise = content.rise();
-            let glass_fx = glass::Glass::new(glass, radius * scale).ok();
+            let glass_fx = glass::Glass::new(glass, radius * scale).ok().inspect(|fx| fx.watch_panel(hwnd));
 
             let text = Text::new(scale)?;
 
@@ -1246,24 +1305,50 @@ impl Panel {
         let liquid = self.content.liquid();
         // Liquid Glass ligado: todo painel usa a tinta mais transparente e ganha o brilho do dock.
         let sheen = crate::config::liquid_glass();
-        let fill_color = if liquid || sheen { pal.glass } else { pal.tint };
+        // Com imagem do que está atrás, o vidro é a lente (já com a tinta); sem ela, só a pintura.
+        let panes = self.glass_fx.as_ref().and_then(|fx| fx.panes());
+        let cards: Vec<[f32; 4]> = match &panes {
+            Some(_) => {
+                let shown = self.widgets.iter().take_while(|(_, y, wh)| y + wh <= h);
+                shown.flat_map(|(wd, y, _)| if let Widget::Cards(c) = wd { card_rects(c, *y, w, s) } else { Vec::new() }).collect()
+            }
+            None => Vec::new(),
+        };
+        let at = (self.x, self.y);
+        let fill_color = match (&panes, liquid || sheen) {
+            (Some(_), _) => [0; 4],
+            (None, true) => pal.glass,
+            (None, false) => pal.tint,
+        };
         let border = if sheen { [0, 0, 0, 0] } else { pal.border };
-        let key: BgKey = (bw, bh, liquid, fill_color, border, pal.shadow, sheen);
+        let key: BgKey = (bw, bh, liquid, fill_color, border, pal.shadow, sheen, pal.glass);
+        let same_lens = |old: &Drawn| match (&old.lens, &panes) {
+            (Some((a, o, c)), Some((b, _))) => std::sync::Arc::ptr_eq(a, b) && *o == at && *c == cards,
+            (None, None) => true,
+            _ => false,
+        };
         let cached = match &self.bg_cache {
-            Some((k, px)) if *k == key && px.len() == bytes.len() => {
-                bytes.copy_from_slice(px);
+            Some(old) if old.key == key && old.px.len() == bytes.len() && same_lens(old) => {
+                bytes.copy_from_slice(&old.px);
                 true
             }
             _ => false,
         };
-        if !cached {
+        let shaded = match &self.bg_cache {
+            Some(old) if !cached && panes.is_some() && old.key == key && old.shade.len() == bytes.len() => {
+                bytes.copy_from_slice(&old.shade);
+                true
+            }
+            _ => false,
+        };
+        if !cached && !shaded {
             bytes.fill(0);
         }
         let Some(mut pm) = PixmapMut::from_bytes(bytes, bw as u32, bh as u32) else { return };
         let tf = Transform::from_translate(m, mt);
         let radius = if liquid { LIQUID_RADIUS } else { RADIUS } * s;
 
-        if !cached {
+        if !cached && !shaded {
             let bg = Background { m, mt, s, radius, shadow: pal.shadow, fill: fill_color, border };
             // Desenha o fundo num tamanho mínimo e estica o meio (cantos iguais, bordas repetidas):
             // a sombra em tamanho cheio custa de 4 a 11 ms; esticar, uma cópia de memória.
@@ -1278,11 +1363,26 @@ impl Panel {
             } else {
                 bg.draw(&mut pm, w, h);
             }
-            // O brilho tem degradês que não podem ser esticados: vai no tamanho cheio, depois.
-            if sheen {
+        }
+        if !cached {
+            // As imagens anteriores são refeitas no mesmo lugar, para não pedir memória a cada foto.
+            let (mut shade, mut px) = self.bg_cache.take().map(|old| (old.shade, old.px)).unwrap_or_default();
+            let keep = |to: &mut Vec<u8>, from: &[u8]| {
+                to.clear();
+                to.extend_from_slice(from);
+            };
+            if let Some((clear, frost)) = &panes {
+                if !shaded {
+                    keep(&mut shade, pm.data_mut());
+                }
+                let origin = (self.x - m as i32, self.y - mt as i32);
+                glaze(&mut pm, [m as i32, mt as i32, self.w, self.h], radius, s, origin, clear, frost, &pal, &cards);
+            } else if sheen {
+                // O brilho tem degradês que não podem ser esticados: vai no tamanho cheio, depois.
                 crate::render::glass_sheen(&mut pm, m, mt, m + w, mt + h, radius, crate::light_theme(), 8.0 * s);
             }
-            self.bg_cache = Some((key, pm.data_mut().to_vec()));
+            keep(&mut px, pm.data_mut());
+            self.bg_cache = Some(Drawn { key, lens: panes.as_ref().map(|(clear, _)| (clear.clone(), at, cards)), shade, px });
         }
 
         let fill = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]| {
@@ -1552,20 +1652,16 @@ impl Panel {
                     }
                 }
                 Widget::Cards(cards) => {
-                    let (pad, gap, ch) = (CARD_PAD * s, CARD_GAP * s, CARD_H * s);
-                    let cw = (w - 2.0 * pad - gap) / 2.0;
+                    let ch = CARD_H * s;
                     let r = CARD_RADIUS * s;
                     let stroke = Stroke { width: 1.0, ..Default::default() };
-                    let (pos, _) = pack(cards);
-                    for (card, &(col, row)) in cards.iter().zip(&pos) {
-                        let (sc, sr) = card.span();
-                        let cx = pad + col as f32 * (cw + gap);
-                        let cy = y + pad + row as f32 * (ch + gap);
-                        let bw = sc as f32 * cw + (sc - 1) as f32 * gap;
-                        let bh = sr as f32 * ch + (sr - 1) as f32 * gap;
-                        fill(&mut pm, cx, cy, bw, bh, r, pal.card);
-                        if let Some(p) = rounded_rect(cx + 0.5, cy + 0.5, bw - 1.0, bh - 1.0, r - 0.5) {
-                            pm.stroke_path(&p, &paint(pal.card_line), &stroke, tf, None);
+                    for (card, [cx, cy, bw, bh]) in cards.iter().zip(card_rects(cards, y, w, s)) {
+                        // Com a lente, o cartão já veio no fundo.
+                        if panes.is_none() {
+                            fill(&mut pm, cx, cy, bw, bh, r, pal.card);
+                            if let Some(p) = rounded_rect(cx + 0.5, cy + 0.5, bw - 1.0, bh - 1.0, r - 0.5) {
+                                pm.stroke_path(&p, &paint(pal.card_line), &stroke, tf, None);
+                            }
                         }
                         match card {
                             Card::Tile(t) | Card::WideTile(t) => {
@@ -2572,6 +2668,16 @@ pub fn refresh() {
     with_panel(|p| p.rebuild());
 }
 
+/// O plano de fundo parado ficou pronto ou mudou: o vidro do painel aberto acompanha.
+pub fn backdrop_changed() {
+    with_panel(|p| {
+        if let Some(fx) = &p.glass_fx {
+            fx.refresh();
+        }
+        p.redraw();
+    });
+}
+
 /// Rebuild an open panel after a Windows UI-language change.
 pub fn language_changed() {
     refresh();
@@ -2718,6 +2824,10 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 LRESULT(0)
             }
+            glass::WM_LENS => {
+                with_panel(|p| p.redraw());
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE => {
                 // Pode ser a troca de tema claro/escuro.
                 with_panel(|p| p.redraw());
@@ -2731,6 +2841,43 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 #[cfg(test)]
 mod bg_tests {
     use super::*;
+
+    #[test]
+    fn tinta_do_cartao_soma_com_a_do_painel() {
+        assert_eq!(over([10, 20, 30, 100], [0, 0, 0, 0]), [10, 20, 30, 100]);
+        assert_eq!(over([0, 0, 0, 0], [255, 255, 255, 30]), [255, 255, 255, 30]);
+        let [r, .., a] = over([28, 28, 32, 105], [255, 255, 255, 30]);
+        assert!(a > 105 && r > 28 && r < 255);
+    }
+
+    /// Vidro de um painel com cartões sobre um print (`LUMINA_AMOSTRA`/tela.raw, BGRA 1920x1080).
+    #[test]
+    #[ignore]
+    fn amostra_do_painel() {
+        let dir = std::env::var("LUMINA_AMOSTRA").unwrap();
+        let tela = std::fs::read(format!("{dir}/tela.raw")).unwrap();
+        let clear = crate::glass::lens_image(&tela, 1920, 1080, 0, 0, 50.0, 1.0, 0.0);
+        let (mut px, w, h) = crate::glass::shrink(&tela, 1920, 1080);
+        crate::glass::finish(&mut px, w as usize, h as usize);
+        let frost = Backdrop { px, w, h, x: 0, y: 0, down: 4 };
+        let pal = Palette::new();
+        let tile = || Card::Tile(Tile { glyph: 0, title: String::new(), sub: String::new(), on: false, open: 0, toggle: 0 });
+        let cards = card_rects(&[tile(), tile(), tile(), tile(), tile(), tile()], 0.0, 340.0, 1.0);
+        let mut out = tela.clone();
+        let mut pm = PixmapMut::from_bytes(&mut out, 1920, 1080).unwrap();
+        let t = Instant::now();
+        for _ in 0..20 {
+            glaze(&mut pm, [1500, 60, 340, 420], LIQUID_RADIUS, 1.0, (0, 0), &clear, &frost, &pal, &cards);
+        }
+        eprintln!("painel com 6 cartões: {:?} por quadro", t.elapsed() / 20);
+        glaze(&mut pm, [600, 300, 680, 600], RADIUS, 1.0, (0, 0), &clear, &frost, &pal, &[]);
+        let t = Instant::now();
+        for _ in 0..20 {
+            glaze(&mut pm, [600, 300, 680, 600], RADIUS, 1.0, (0, 0), &clear, &frost, &pal, &[]);
+        }
+        eprintln!("painel 680x600: {:?} por quadro", t.elapsed() / 20);
+        std::fs::write(format!("{dir}/painel.raw"), &out).unwrap();
+    }
 
     /// O fundo esticado a partir do tamanho mínimo bate com o desenhado em tamanho cheio.
     #[test]

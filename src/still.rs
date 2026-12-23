@@ -55,6 +55,8 @@ pub struct Shot {
     pub px: Vec<u8>,
     /// O mesmo plano de fundo quase nítido, para a lente (só com o Liquid Glass ligado).
     pub clear: Option<Arc<crate::lens::Backdrop>>,
+    /// `px` de novo, para o miolo da lente dos painéis (só com o Liquid Glass ligado).
+    pub frost: Option<Arc<crate::lens::Backdrop>>,
     pub w: i32,
     pub h: i32,
     /// Canto de cima à esquerda da área coberta, em coordenadas da tela.
@@ -383,8 +385,9 @@ fn render() -> Option<Shot> {
         Arc::new(b)
     });
     crate::glass::finish(&mut c.px, c.w as usize, c.h as usize);
+    let frost = clear.is_some().then(|| Arc::new(crate::lens::Backdrop { px: c.px.clone(), w: c.w, h: c.h, x: c.area.left, y: c.area.top, down: DOWN }));
     let made = MADE.fetch_add(1, Ordering::AcqRel) + 1;
-    Some(Shot { px: c.px, clear, w: c.w, h: c.h, x: c.area.left, y: c.area.top, made })
+    Some(Shot { px: c.px, clear, frost, w: c.w, h: c.h, x: c.area.left, y: c.area.top, made })
 }
 
 #[cfg(test)]

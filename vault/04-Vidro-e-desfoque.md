@@ -96,7 +96,20 @@ Medido (mouse simulado rapido, 60 Hz): 58 quadros/s sem lente, 56,5-57,6 com a l
 plano de fundo; quadros atrasados 7-8 -> 8-12 em ~170; desenho p95 8-9 -> 12-15 ms. CPU com o dock visivel e o mouse parado, em % de um
 nucleo: 0,9 sem lente; 2,5 com o fundo parado; ~21 com tudo mudando atras (video).
 
-**Paineis e barra do topo:** ainda so pintura (`glass_sheen`, `liquid_sheen`).
+**Paineis (Central, calendario, lancador...): a mesma lente (`lens::pane`, `panel::glaze`).** Diferencas do dock:
+- Borda curva de largura fixa (`BEZEL` 28 px; cartoes `CARD_BEZEL` 16 px), nao proporcional a altura.
+- A ponta mostra o fundo quase nitido e distorcido; dali para dentro passa ao fundo bem desfocado (`Glaze::frost`,
+  `frosted`), para o texto continuar legivel. A ponta tambem leva menos tinta.
+- Cada cartao da Central e uma placa de vidro propria, desenhada junto com o fundo.
+- `Glass::watch_panel` traz as duas imagens (`panes`) e avisa a janela do painel (`WM_LENS`); com algo se mexendo atras,
+  uma foto a cada 33 ms no maximo (`PACE_PANEL`), e nenhum redesenho com tudo parado.
+- O fundo pronto fica em `Drawn` (`px`); a sombra, a parte (`shade`). Hover e controles so copiam memoria.
+- Sem imagem do fundo (`Dwm`, `Solid`, ou antes da primeira foto) continua o brilho pintado (`glass_sheen`). No efeito
+  Bloco a animacao de abrir ainda usa a pintura e a lente entra no fim.
+
+Medido: ~5 ms por fundo (340x420 com 6 cartoes, ou 680x600). Falta medir por mais tempo com video atras do painel.
+
+**Barra do topo:** ainda so pintura (`liquid_sheen`).
 
 ## Pendente
-Refracao nos paineis e na barra do topo, se o dono quiser.
+Refracao na barra do topo, se o dono quiser.

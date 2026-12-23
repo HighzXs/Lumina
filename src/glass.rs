@@ -134,10 +134,12 @@ thread_local! {
 /// Foto ao vivo em andamento numa thread à parte: `None` = ainda fazendo, `Some(None)` = falhou.
 type Job = std::sync::Arc<std::sync::Mutex<Option<Option<Shot>>>>;
 
-/// Imagem nova para a lente do Liquid Glass (postada para a janela do dock; wParam = o vidro).
+/// Imagem nova para a lente do Liquid Glass (postada para a janela do dock ou do painel; wParam = o vidro).
 pub const WM_LENS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 98;
 /// Acompanhando o fundo: espera entre fotos com algo se movendo, e com tudo parado.
 const PACE: Duration = Duration::from_millis(16);
+/// Nos painéis o miolo é fosco e o desenho é maior: metade dos quadros basta.
+const PACE_PANEL: Duration = Duration::from_millis(33);
 const PACE_CALM: Duration = Duration::from_millis(200);
 /// Fotos iguais seguidas para passar ao ritmo parado.
 const CALM_AFTER: u32 = 6;
@@ -160,7 +162,12 @@ pub struct Inner {
     again: Cell<bool>,
     /// Fundo do dock: com o Liquid Glass, acompanha o que se move atrás (ver [`Inner::watch`]).
     watch: Cell<bool>,
+    /// Janela avisada (`WM_LENS`) quando a imagem da lente muda; vazia = a do dock.
+    to: Cell<HWND>,
+    /// Painel: a lente precisa também do fundo bem desfocado (o miolo, ver `lens::Glaze::frost`).
+    frosted: Cell<bool>,
     lens: RefCell<Option<std::sync::Arc<Backdrop>>>,
+    frost: RefCell<Option<std::sync::Arc<Backdrop>>>,
     /// Resumo da última foto (igual = nada mudou atrás) e quantas seguidas vieram iguais.
     seen: Cell<u64>,
     calm: Cell<u32>,
@@ -235,7 +242,10 @@ impl Glass {
                 busy: Cell::new(false),
                 again: Cell::new(false),
                 watch: Cell::new(false),
+                to: Cell::new(HWND::default()),
+                frosted: Cell::new(false),
                 lens: RefCell::new(None),
+                frost: RefCell::new(None),
                 seen: Cell::new(0),
                 calm: Cell::new(0),
                 due: Cell::new(None),
@@ -271,6 +281,24 @@ impl Inner {
         self.watch.set(true);
     }
 
+    /// Vidro de um painel: como [`Self::watch`], mas avisa a janela `to` e traz também o fundo
+    /// desfocado do miolo ([`Self::panes`]).
+    pub fn watch_panel(&self, to: HWND) {
+        self.to.set(to);
+        self.frosted.set(true);
+        self.watch.set(true);
+    }
+
+    /// As duas imagens da lente de um painel: quase nítida e bem desfocada.
+    pub fn panes(&self) -> Option<(std::sync::Arc<Backdrop>, std::sync::Arc<Backdrop>)> {
+        let clear = self.lens()?;
+        let frost = match mode() {
+            Mode::Still => crate::still::get().and_then(|s| s.frost.clone()),
+            _ => self.frost.borrow().clone(),
+        };
+        Some((clear, frost?))
+    }
+
     /// O que a lente mostra agora; `None` = sem lente (desligada, ou modo em que não dá para ler o
     /// que está atrás: vidro do Windows e modo jogo).
     pub fn lens(&self) -> Option<std::sync::Arc<Backdrop>> {
@@ -291,6 +319,7 @@ impl Inner {
         }
         if !crate::config::liquid_glass() {
             // Acabou de ser desligado: uma última foto, para o vidro comum.
+            self.frost.take();
             if self.lens.take().is_some() {
                 self.refresh_live(true);
                 return true;
@@ -304,7 +333,11 @@ impl Inner {
             Some(at) if Instant::now() >= at => self.refresh_live(true),
             Some(_) => {}
             None => {
-                let pace = if self.calm.get() >= CALM_AFTER { PACE_CALM } else { PACE };
+                let pace = match (self.calm.get() >= CALM_AFTER, self.frosted.get()) {
+                    (true, _) => PACE_CALM,
+                    (false, true) => PACE_PANEL,
+                    (false, false) => PACE,
+                };
                 self.due.set(Some(Instant::now() + pace));
                 unsafe {
                     windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, pace.as_millis() as u32, Some(live_tick));
@@ -466,6 +499,7 @@ impl Inner {
             lens,
             // Com a lente por cima, o vidro da Composition fica coberto: basta a primeira foto.
             glass: !lens || self.own.borrow().shown != Some(Mode::Live),
+            frost: lens && self.frosted.get(),
             seen: self.seen.get(),
         };
         crate::bg::spawn(move || {
@@ -492,11 +526,16 @@ impl Inner {
                 }
                 let lens = shot.clear.is_some();
                 self.lens.replace(shot.clear);
+                self.frost.replace(shot.frost);
                 if lens {
                     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
                     unsafe {
-                        if let Ok(dock) = FindWindowW(windows::core::w!("Lumina"), None) {
-                            let _ = PostMessageW(Some(dock), WM_LENS, windows::Win32::Foundation::WPARAM(self.hwnd.0 as usize), LPARAM(0));
+                        let to = match self.to.get() {
+                            to if to.is_invalid() => FindWindowW(windows::core::w!("Lumina"), None).ok(),
+                            to => Some(to),
+                        };
+                        if let Some(to) = to {
+                            let _ = PostMessageW(Some(to), WM_LENS, windows::Win32::Foundation::WPARAM(self.hwnd.0 as usize), LPARAM(0));
                         }
                     }
                 }
@@ -717,6 +756,8 @@ struct Capture {
     seen: u64,
     /// A mesma área quase nítida, para a lente do Liquid Glass.
     clear: Option<std::sync::Arc<Backdrop>>,
+    /// O desfoque comum, para o miolo da lente de um painel.
+    frost: Option<std::sync::Arc<Backdrop>>,
     /// Vazia quando só a lente foi pedida.
     px: Vec<u8>,
     w: i32,
@@ -731,6 +772,8 @@ struct Want {
     lens: bool,
     /// O desfoque comum, para a Composition.
     glass: bool,
+    /// O desfoque comum, para o miolo da lente de um painel.
+    frost: bool,
     /// Resumo da foto anterior.
     seen: u64,
 }
@@ -743,6 +786,8 @@ enum Shot {
 
 /// Folga da foto com a lente: o dock cresce no zoom e desliza ao aparecer sem sair da imagem.
 const LENS_PAD: (i32, i32) = (160, 112);
+/// Nos painéis a lente só puxa imagem de dentro da placa: basta a folga do desfoque e do deslize ao abrir.
+const PANEL_PAD: (i32, i32) = (PAD, 64);
 /// A imagem da lente é guardada em metade do tamanho.
 const LENS_DOWN: i32 = 2;
 
@@ -791,7 +836,11 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         )
     };
     // Área lida da tela (com folga), cortada ao desktop e presa à grade.
-    let (pad_x, pad_y) = if lens { LENS_PAD } else { (PAD, PAD) };
+    let (pad_x, pad_y) = match (lens, want.frost) {
+        (true, true) => PANEL_PAD,
+        (true, false) => LENS_PAD,
+        _ => (PAD, PAD),
+    };
     let sx0 = snap((r.left - pad_x).max(vx), vx);
     let sy0 = snap((r.top - pad_y).max(vy), vy);
     let sx1 = (r.right + pad_x).min(vx + vw);
@@ -814,7 +863,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
             return Err(Shot::Same);
         }
         let clear = lens.then(|| std::sync::Arc::new(lens_image(full, sw, sh, sx0, sy0, strength, sat, bright)));
-        Ok((now, clear, want.glass.then(|| shrink(full, sw, sh)).unwrap_or_default()))
+        Ok((now, clear, (want.glass || want.frost).then(|| shrink(full, sw, sh)).unwrap_or_default()))
     };
     let got = unsafe {
         let screen = GetDC(None);
@@ -851,10 +900,16 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         Ok(new) => new,
         Err(same) => return Some(same),
     };
-    if want.glass {
+    if want.glass || want.frost {
         finish(&mut small, bw as usize, bh as usize);
     }
-    Some(Shot::New(Capture { seen, clear, px: small, w: bw, h: bh, x: sx0, y: sy0 }))
+    let soft = |px: Vec<u8>| std::sync::Arc::new(Backdrop { px, w: bw, h: bh, x: sx0, y: sy0, down: DOWN });
+    let (frost, px) = match (want.frost, want.glass) {
+        (true, true) => (Some(soft(small.clone())), small),
+        (true, false) => (Some(soft(small)), Vec::new()),
+        (false, _) => (None, small),
+    };
+    Some(Shot::New(Capture { seen, clear, frost, px, w: bw, h: bh, x: sx0, y: sy0 }))
 }
 
 /// Média de cada bloco [`DOWN`] x [`DOWN`] de uma imagem BGRA `w` x `h` (saída opaca).

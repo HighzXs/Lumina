@@ -2011,6 +2011,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 });
+                panel::backdrop_changed();
                 LRESULT(0)
             }
             wallpaper::WM_THUMBS => {
