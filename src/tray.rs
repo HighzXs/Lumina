@@ -193,7 +193,9 @@ pub fn start(icon_px: u32, on_change: fn()) -> windows::core::Result<()> {
         // dock anterior e acabam registrando o ícone só no Explorer.
         SetTimer(Some(hwnd), TIMER_REBROADCAST, REBROADCAST_ON_START_MS, None);
     }
-    broadcast_taskbar_created();
+    // Neste momento o Windows também está mudando a área útil da tela, que já faz a janela frágil se
+    // refazer: ela só é avisada no segundo pedido, com a tela assentada.
+    broadcast_taskbar_created(|_| true);
     Ok(())
 }
 
@@ -209,7 +211,23 @@ pub fn stop() {
             let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(instance.into()));
         }
     }
-    broadcast_taskbar_created();
+    // Os ícones foram repassados ao Explorer enquanto estavam aqui.
+    broadcast_taskbar_created(|_| true);
+}
+
+/// Processos que já registraram ícone aqui.
+fn owners() -> Vec<u32> {
+    STATE.with_borrow(|s| {
+        let icons = s.as_ref().map(|s| s.icons.as_slice()).unwrap_or_default();
+        icons
+            .iter()
+            .map(|e| {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(hwnd32(e.hwnd), Some(&mut pid)) };
+                pid
+            })
+            .collect()
+    })
 }
 
 /// Ícones visíveis (sem NIS_HIDDEN), em ordem de chegada.
@@ -313,11 +331,10 @@ pub fn close_app(index: usize) {
     }
 }
 
-fn broadcast_taskbar_created() {
+/// `spare`: ver [`crate::taskbar::announce`].
+fn broadcast_taskbar_created(spare: impl Fn(u32) -> bool) {
     BROADCASTING.set(true);
-    unsafe {
-        let _ = SendNotifyMessageW(HWND_BROADCAST, TASKBAR_CREATED.get(), WPARAM(0), LPARAM(0));
-    }
+    crate::taskbar::announce(spare);
     BROADCASTING.set(false);
 }
 
@@ -473,7 +490,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_REBROADCAST => unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_REBROADCAST);
                     make_topmost(hwnd);
-                    broadcast_taskbar_created();
+                    let here = owners();
+                    broadcast_taskbar_created(|pid| here.contains(&pid));
                 },
                 _ => {}
             }

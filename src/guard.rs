@@ -6,14 +6,12 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, HWND_BROADCAST, RegisterWindowMessageW, SendNotifyMessageW,
-};
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::w;
 
 /// Tempo mínimo de vida do dock para o vigia reabri-lo depois de um travamento.
@@ -70,10 +68,8 @@ pub fn run_if_requested() -> bool {
     if crate::taskbar::needs_restore() {
         crate::log::line("restaurando a barra do Windows");
         crate::taskbar::restore();
-        unsafe {
-            let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-            let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
-        }
+        // O dock repassava os ícones ao Explorer: quem é frágil ao aviso já tem o seu lá.
+        crate::taskbar::announce(|_| true);
     }
     if should_restart(exit_code, uptime)
         && let Ok(exe) = std::env::current_exe()

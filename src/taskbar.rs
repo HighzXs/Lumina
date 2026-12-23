@@ -36,6 +36,47 @@ pub fn explorer_tray() -> Option<HWND> {
     None
 }
 
+/// Janela do Wallpaper Engine que, ao receber `TaskbarCreated`, põe o ícone de volta na bandeja, mas
+/// também recarrega o papel de parede inteiro. Às vezes ele cai no meio de uma recarga (volta de um
+/// `CreateWindowExW` para uma DLL dele que já foi descarregada), então só é avisada quando o ícone faz
+/// falta, e em fila, para não interromper uma recarga em andamento.
+const FRAGILE: &str = "WPEEventWindow";
+
+/// Janelas que recebem o aviso de [`announce`], e se cada uma é [`FRAGILE`].
+fn listeners(spare: impl Fn(u32) -> bool) -> Vec<(HWND, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        unsafe { &mut *(lp.0 as *mut Vec<HWND>) }.push(hwnd);
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut Vec<HWND> as isize)) };
+    let with_kind = |hwnd: HWND| {
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let fragile = String::from_utf16_lossy(&class[..n]) == FRAGILE;
+        (!fragile || !spare(pid)).then_some((hwnd, fragile))
+    };
+    all.into_iter().filter_map(with_kind).collect()
+}
+
+/// Diz aos apps que a barra de tarefas foi recriada (`TaskbarCreated`), para registrarem de novo os
+/// ícones da bandeja. Vai janela por janela, e não por `HWND_BROADCAST`, para poder poupar a [`FRAGILE`]
+/// dos processos em que `spare` é verdadeiro (o ícone já está onde devia).
+pub fn announce(spare: impl Fn(u32) -> bool) {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW, SendNotifyMessageW};
+    let msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    for (hwnd, fragile) in listeners(spare) {
+        let _ = match fragile {
+            true => unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) },
+            false => unsafe { SendNotifyMessageW(hwnd, msg, WPARAM(0), LPARAM(0)) },
+        };
+    }
+}
+
 /// Roda `f` com a barra do Explorer à frente da nossa Shell_TrayWnd (tray.rs), que volta ao topo no
 /// fim. `SHAppBarMessage` fala com a que estiver na frente; quando é a nossa, neste mesmo processo, o
 /// registro da AppBar chega ao Explorer pelo repasse, mas a posição dela não, e a reserva se perde.
@@ -188,4 +229,40 @@ pub fn restore() {
 /// Tamanho da tela principal.
 pub fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use super::*;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe extern "system" fn proc(
+        h: HWND,
+        m: u32,
+        w: windows::Win32::Foundation::WPARAM,
+        l: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    #[test]
+    fn aviso_so_poupa_a_janela_fragil_de_quem_ja_tem_icone() {
+        let make = |class: PCWSTR| unsafe {
+            let module = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: class, ..Default::default() });
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None).unwrap()
+        };
+        let (events, tray) = (make(w!("WPEEventWindow")), make(w!("WPETrayWindow")));
+        let own = unsafe { GetCurrentProcessId() };
+        let told = listeners(|pid| pid == own);
+        assert!(!told.contains(&(events, true)) && told.contains(&(tray, false)));
+        assert!(listeners(|_| false).contains(&(events, true)), "sem ícone, também é avisada");
+        for h in [events, tray] {
+            let _ = unsafe { DestroyWindow(h) };
+        }
+    }
 }

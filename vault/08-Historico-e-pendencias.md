@@ -47,9 +47,19 @@ Falta: instalar os ganchos (so o dono pode aprovar; nada os instala para outros 
 - Rede de seguranca: `keep_reserved` confere a reserva e pede de novo (log `reserva do topo perdida`). Provocado nos dois monitores: volta em 0,6 a 3 s.
 - A 0.6.0 instalada ficou presa ao fechar com um app em tela cheia aberto e so saiu quando ele fechou. Causa nao investigada: fechar o app em tela cheia antes de trocar o dock.
 
-## Wallpaper Engine cai quando o dock abre (aberto, 2026-12-23)
-As duas quedas do `wallpaper64.exe` que o registro do dock cobre foram ate 2 s depois de o dock abrir: 22/12 00:46:19 (dock
-00:46:18) e 23/12 08:54:17 (dock 08:54:16). Nem toda abertura derruba (23/12 08:31, 08:47 e 08:48 nao). A falha e
-em `cloneextensions64.dll_unloaded`: o programa executa uma DLL dele que ja descarregou. Suspeita: o aviso
-`TaskbarCreated` que o `tray.rs` manda a todos ao abrir e fechar (e repete pouco depois), que o Wallpaper Engine
-trata como reinicio do Explorer. Nao corrigido nem provado.
+## Wallpaper Engine cai quando o dock abre (reduzido, nao resolvido; 2026-12-23)
+Quedas do `wallpaper64.exe` 1 a 2 s depois de o dock abrir: 22/12 00:46, 23/12 08:54 e 09:15. A maioria das aberturas nao
+derruba. Os despejos mostram sempre o mesmo ponto: `CreateClone` da `cloneextensions64.dll` volta de um `CreateWindowExW` e
+a DLL ja foi descarregada. Ou seja, ele cai no meio de uma recarga do papel de parede. E defeito dele.
+
+Duas coisas do dock provocam recarga (medido):
+- `TaskbarCreated` na janela `WPEEventWindow`. A mesma janela devolve o icone da bandeja, entao nao da para nunca avisar.
+- A area util da tela mudar (barra do Windows some, topo reservado). Quem avisa e o Windows; nao da para evitar.
+
+O que mudou (`taskbar::announce`): essa janela nao e avisada ao fechar nem ao abrir; so no segundo pedido (3 s), se o icone
+nao estiver aqui, e por `PostMessage` (nao interrompe uma recarga). Antes: 3 avisos por troca, 3 a 4 recargas.
+A queda nao foi reproduzida so com avisos (58 tentativas por jeito), entao a colisao aviso + area util e hipotese.
+A queda das 09:15 foi com uma versao intermediaria, que ainda avisava ao abrir.
+Se voltar a cair: no Wallpaper Engine, usar papel de parede por monitor em vez de duplicado deve evitar o `CreateClone`
+(nao testado).
+Cuidado ao testar: caido, o processo continua vivo enquanto a janela de erro esta aberta. Conferir os `.mdmp`.
