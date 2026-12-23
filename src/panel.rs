@@ -244,8 +244,8 @@ struct Drawn {
 }
 
 /// Largura da borda curva do vidro do painel e dos cartões dele (px antes da escala).
-const BEZEL: f32 = 28.0;
-const CARD_BEZEL: f32 = 16.0;
+const BEZEL: f32 = 34.0;
+const CARD_BEZEL: f32 = 19.0;
 
 /// `top` sobre `under` (RGBA sem pré-multiplicar): uma tinta só com o efeito das duas.
 fn over(under: [u8; 4], top: [u8; 4]) -> [u8; 4] {
@@ -2858,7 +2858,10 @@ mod bg_tests {
         let tela = std::fs::read(format!("{dir}/tela.raw")).unwrap();
         let clear = crate::glass::lens_image(&tela, 1920, 1080, 0, 0, 50.0, 1.0, 0.0);
         let (mut px, w, h) = crate::glass::shrink(&tela, 1920, 1080);
+        let sharp = px.clone();
         crate::glass::finish(&mut px, w as usize, h as usize);
+        let blurred = std::mem::replace(&mut px, sharp);
+        crate::glass::frost_over(&mut px, &blurred);
         let frost = Backdrop { px, w, h, x: 0, y: 0, down: 4 };
         let pal = Palette::new();
         let tile = || Card::Tile(Tile { glyph: 0, title: String::new(), sub: String::new(), on: false, open: 0, toggle: 0 });

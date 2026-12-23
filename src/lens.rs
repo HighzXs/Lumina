@@ -1,7 +1,7 @@
 //! Lente do Liquid Glass: o fundo do dock como uma placa de vidro grossa de borda arredondada.
 //! Cada ponto perto da borda mostra a imagem de outro lugar, desviada pela curva do vidro (lei de
 //! Snell), com um pouco de dispersão (o vermelho desvia menos que o azul) e brilho conforme o lado
-//! para onde a borda está virada. No meio o vidro é plano: sem desvio.
+//! para onde a borda está virada. No meio o vidro quase não curva: só amplia um pouco ([`ZOOM`]).
 //!
 //! É desenhada na mesma imagem dos ícones, e não na janela de vidro, para acompanhar o zoom do
 //! mouse no mesmo quadro. A imagem de trás ([`Backdrop`]) vem pronta de outra thread.
@@ -24,25 +24,40 @@ const IOR: f32 = 1.5;
 /// Largura da borda curva, em fração da altura da placa.
 const BEZEL: f32 = 0.42;
 /// Quanto o fundo fica atrás da placa, em larguras de borda (mais longe = desvio maior).
-const GAP: f32 = 1.0;
+const GAP: f32 = 1.8;
+/// Forma da borda curva: 2 = arco de círculo (curva até o fim da borda), 4 = quase toda a curva
+/// espremida na ponta.
+const CURVE: f32 = 2.5;
 /// Desvio relativo do azul, do verde e do vermelho (dispersão: o azul dobra mais).
-const SPREAD: [f32; 3] = [1.07, 1.0, 0.93];
+const SPREAD: [f32; 3] = [1.06, 1.0, 0.94];
+/// O meio do vidro amplia o que está atrás: cada ponto mostra o que está a esta fração da distância
+/// até o centro da placa.
+const ZOOM: f32 = 0.94;
+/// Saturação do que se vê pelo vidro (sem isso o desfoque e a tinta deixam tudo cinza).
+const VIVID: f32 = 1.3;
+/// Quanto o miolo fosco puxa um fundo da cor do texto para o lado contrário (claro escurece no tema
+/// escuro, escuro clareia no claro).
+const CALM: f32 = 0.28;
+/// Onde o miolo fosco começa e onde toma conta, em larguras de borda.
+const FROST: (f32, f32) = (0.45, 1.35);
+/// Reflexo suave na metade de cima da placa.
+const SHEEN: f32 = 0.05;
 /// Entradas da tabela de desvio por pixel de distância da borda.
 const FINE: f32 = 4.0;
 /// De onde vem a luz (cima, um pouco à esquerda).
-const LIGHT: (f32, f32) = (-0.5, -0.866);
+const LIGHT: (f32, f32) = (-0.6, -0.8);
 
 /// Desvio lateral (em pixels, para dentro) de um raio que entra a `d` pixels da borda, numa placa
-/// de borda curva com `bezel` pixels de largura. Altura do vidro: superelipse de grau 4, que chega
-/// ao topo plano sem quina.
+/// de borda curva com `bezel` pixels de largura. Altura do vidro: superelipse de grau [`CURVE`], que
+/// chega ao topo plano sem quina. Com [`GAP`] grande a ponta mostra o fundo espelhado.
 fn shift(d: f32, bezel: f32) -> f32 {
     if d >= bezel {
         return 0.0;
     }
     let x = (d / bezel).max(0.0005);
-    let k = 1.0 - (1.0 - x).powi(4);
-    let height = k.powf(0.25);
-    let slope = (1.0 - x).powi(3) * k.powf(-0.75);
+    let k = 1.0 - (1.0 - x).powf(CURVE);
+    let height = k.powf(1.0 / CURVE);
+    let slope = (1.0 - x).powf(CURVE - 1.0) * k.powf(1.0 / CURVE - 1.0);
     let enter = slope.atan();
     let inside = (enter.sin() / IOR).asin();
     (enter - inside).tan() * (height + GAP) * bezel
@@ -125,9 +140,9 @@ impl Backdrop {
     }
 
     /// Os pixels entre as colunas `xs` da tela (inclusive), já misturados na vertical, cada cor na
-    /// altura dela em `sy`. Devolve a coluna da imagem em que `line` começa (ver [`Self::along`]).
-    fn row(&self, xs: (i32, i32), sy: [f32; 3], line: &mut Vec<[f32; 3]>) -> usize {
-        let u = |x: i32| self.at(x as f32, self.x, self.w) as usize;
+    /// altura dela em `sy`. Devolve a coluna da imagem em que `line` começa.
+    fn row(&self, xs: (f32, f32), sy: [f32; 3], line: &mut Vec<[f32; 3]>) -> usize {
+        let u = |x: f32| self.at(x, self.x, self.w) as usize;
         let (first, last) = (u(xs.0), (u(xs.1) + 1).min(self.w as usize - 1));
         line.clear();
         line.resize(last - first + 2, [0.0; 3]);
@@ -146,13 +161,16 @@ impl Backdrop {
         first
     }
 
-    /// Cor da coluna `x` da tela numa linha de [`Self::row`].
-    #[inline]
-    fn along(&self, first: usize, line: &[[f32; 3]], x: i32) -> [f32; 3] {
-        let at = self.at(x as f32, self.x, self.w) - first as f32;
-        let (i, f) = (at as usize, at.fract());
-        let (p, q) = (line[i], line[i + 1]);
-        [0, 1, 2].map(|c| p[c] + (q[c] - p[c]) * f)
+    /// Mistura em `line` (linha de [`Self::row`] que começa em `first`) a linha `haze` de `soft`, que
+    /// tem outra escala e começa em `begin`.
+    fn blend(&self, first: usize, line: &mut [[f32; 3]], soft: &Self, begin: usize, haze: &[[f32; 3]], fog: f32) {
+        for (i, p) in (first..).zip(line) {
+            let x = (i as f32 + 0.5) * self.down as f32 - 0.5 + self.x as f32;
+            let at = (soft.at(x, soft.x, soft.w) - begin as f32).clamp(0.0, (haze.len() - 2) as f32);
+            let (k, f) = (at as usize, at.fract());
+            let (a, b) = (haze[k], haze[k + 1]);
+            *p = [0, 1, 2].map(|c| p[c] + (a[c] + (b[c] - a[c]) * f - p[c]) * fog);
+        }
     }
 }
 
@@ -170,7 +188,15 @@ struct Side {
     clear: [(usize, usize, f32); 3],
     soft: Option<(usize, usize, f32)>,
     fog: f32,
+    lit: Lit,
+}
+
+/// Luz num ponto da placa: quanto brilha (soma) e quanto do fundo passa (a linha escura que dá
+/// espessura à borda).
+#[derive(Clone, Copy)]
+struct Lit {
     shine: f32,
+    pass: f32,
 }
 
 impl Side {
@@ -182,10 +208,8 @@ impl Side {
     }
 
     #[inline]
-    fn mix(top: &[u8], low: &[u8], fy: f32, (p, q, fx): (usize, usize, f32), c: usize) -> f32 {
-        let line = |l: &[u8]| l[p + c] as f32 + (l[q + c] as f32 - l[p + c] as f32) * fx;
-        let (a, b) = (line(top), line(low));
-        a + (b - a) * fy
+    fn mix(line: &[u8], (p, q, fx): (usize, usize, f32), c: usize) -> f32 {
+        line[p + c] as f32 + (line[q + c] as f32 - line[p + c] as f32) * fx
     }
 }
 
@@ -215,7 +239,7 @@ pub struct Glaze<'a> {
 
 /// Quanto do fundo desfocado aparece a `d` pixels da borda (0 na ponta, 1 no miolo).
 fn frosted(d: f32, bezel: f32) -> f32 {
-    let x = ((d / bezel - 0.35) / 0.55).clamp(0.0, 1.0);
+    let x = ((d / bezel - FROST.0) / (FROST.1 - FROST.0)).clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
 
@@ -253,25 +277,48 @@ pub fn pane(pm: &mut PixmapMut, plate: &Plate, origin: (i32, i32), glaze: &Glaze
     };
     // tiny-skia guarda RGBA; a imagem de trás é BGRA.
     let (ta, tone) = (tint[3] as f32 / 255.0, [tint[2], tint[1], tint[0]].map(|c| c as f32));
-    let (rim, glow) = if light { (0.95, 0.30) } else { (0.80, 0.16) };
-    // Borda virada para a luz brilha; a do lado oposto recebe a luz que atravessou.
-    let shine = |inside: f32, d: f32, nx: f32, ny: f32| {
+    let glow = if light { 0.36 } else { 0.30 };
+    // Borda virada para a luz brilha; a do lado oposto recebe a luz que atravessou. Bem na ponta o
+    // vidro reflete em qualquer direção (visto quase de lado).
+    let lit = |inside: f32, d: f32, nx: f32, ny: f32| {
         if d >= bezel {
-            return 0.0;
+            return Lit { shine: 0.0, pass: 1.0 };
         }
         let facing = nx * LIGHT.0 + ny * LIGHT.1;
-        let lit = 0.10 + if facing > 0.0 { 0.90 } else { 0.50 } * facing * facing;
-        let thin = (-(inside.max(0.0)) / 1.1).exp() * rim;
-        let wide = (1.0 - d / bezel).powi(2) * glow;
-        (lit * (thin + wide)).min(1.0)
+        let lit = 0.16 + if facing > 0.0 { 0.84 } else { 0.62 } * facing * facing;
+        let q = 1.0 - d / bezel;
+        // Dali para dentro as duas linhas já sumiram: não vale a conta.
+        let (thin, line) = if inside < 10.0 {
+            ((-(inside.max(0.0))).exp() * 0.95, (-((inside - 3.2) / 1.8).powi(2)).exp() * 0.20)
+        } else {
+            (0.0, 0.0)
+        };
+        Lit { shine: lit * (thin + q * q * glow) + q.powi(6) * 0.10, pass: 1.0 - line * (1.0 - 0.5 * lit) }
     };
-    let finish = |c: [f32; 3], fog: f32, shine: f32, cover: f32, out: &mut [u8]| {
+    let sheen = |py: f32| {
+        let x = (1.0 - (py / h as f32 + 0.5) / 0.55).max(0.0);
+        x * x.sqrt() * SHEEN
+    };
+    // Cor do fundo como o vidro a deixa: mais viva e, no miolo fosco, afastada da cor do texto.
+    let grade = |c: [f32; 3], fog: f32| {
+        let gray = 0.114 * c[0] + 0.587 * c[1] + 0.299 * c[2];
+        let calm = if frost.is_some() { CALM * (0.6 + 0.4 * fog) } else { 0.0 };
+        let (keep, add) = if light { (1.0 - calm * (1.0 - gray / 255.0), calm * (255.0 - gray)) } else { (1.0 - calm * gray / 255.0, 0.0) };
+        c.map(|v| (gray + (v - gray) * VIVID).clamp(0.0, 255.0) * keep + add)
+    };
+    // O fundo já com a tinta e a luz.
+    let paint = |c: [f32; 3], fog: f32, Lit { shine, pass }: Lit| {
         // Num painel a ponta tem menos tinta que o miolo: é onde a distorção aparece.
         let ta = if frost.is_some() { ta * (0.65 + 0.35 * fog) } else { ta };
-        let one = |i: usize| {
-            let v = c[i] * (1.0 - ta) + tone[i] * ta;
-            ((v + (255.0 - v) * shine) * cover + 0.5) as u8
-        };
+        let (c, shine) = (grade(c, fog), shine.min(1.0));
+        [0, 1, 2].map(|i| {
+            let v = (c[i] * (1.0 - ta) + tone[i] * ta) * pass;
+            v + (255.0 - v) * shine
+        })
+    };
+    let finish = |c: [f32; 3], fog: f32, lit: Lit, cover: f32, out: &mut [u8]| {
+        let c = paint(c, fog, lit);
+        let one = |i: usize| (c[i] * cover + 0.5) as u8;
         let (first, last) = if bgra { (0, 2) } else { (2, 0) };
         let new = [one(first), one(1), one(last), (255.0 * cover + 0.5) as u8];
         if cover >= 1.0 {
@@ -286,45 +333,81 @@ pub fn pane(pm: &mut PixmapMut, plate: &Plate, origin: (i32, i32), glaze: &Glaze
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let (x0, x1) = (plate.l.max(0), plate.r.min(pw));
     // Entre as pontas a borda é reta: na linha inteira o desvio e o brilho são os mesmos.
-    let cap = relief.ceil() as i32 + 1;
+    // O miolo fosco só está completo em `deep`, um pouco depois da borda curva.
+    let deep = if frost.is_some() { bezel * FROST.1 } else { bezel };
+    let reach = relief.max(deep);
+    let cap = reach.ceil() as i32 + 1;
+    // Ponto da tela que se vê através do meio do vidro.
+    let (cx, cy) = ((origin.0 + plate.l) as f32 + hw - 0.5, (origin.1 + plate.t) as f32 + hh - 0.5);
+    let (zx, zy) = (|x: i32| cx + (x as f32 - cx) * ZOOM, |y: i32| cy + (y as f32 - cy) * ZOOM);
     let m0 = (plate.l + cap).clamp(x0, x1.max(x0));
     let m1 = (plate.r - cap).clamp(m0, x1.max(m0));
-    let (mut line, mut haze): (Vec<[f32; 3]>, Vec<[f32; 3]>) = Default::default();
+    let (mut line, mut haze, mut packed): (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u64>) = Default::default();
     // Placa alta: longe das pontas os lados também são retos, e tudo só depende da coluna.
-    let sides: Vec<Side> = if relief < hh {
+    let sides: Vec<Side> = if reach < hh {
         (x0..m0).chain(m1..x1).map(|x| {
             let px = (x - plate.l) as f32 + 0.5 - hw;
             let (d, nx) = (hw - px.abs(), px.signum());
-            let (s, sx) = (bend(d), (origin.0 + x) as f32);
+            let (s, sx) = (bend(d), zx(origin.0 + x));
             Side {
                 x: x as usize,
                 clear: SPREAD.map(|k| Side::pair(back, sx - nx * s * k)),
                 soft: frost.map(|f| Side::pair(f, sx - nx * s)),
                 fog: if frost.is_some() { frosted(d, bezel) } else { 0.0 },
-                shine: shine(d, d, nx, 0.0),
+                lit: lit(d, d, nx, 0.0),
             }
         }).collect()
     } else {
         Vec::new()
     };
+    // As cores dos lados na linha `i` da imagem de trás.
+    let flank = |i: usize| -> Vec<u64> {
+        let sy = (i as f32 + 0.5) * back.down as f32 - 0.5 + back.y as f32;
+        let gleam = sheen((sy - cy) / ZOOM);
+        let (top, _, _) = back.rows(sy);
+        let soft = frost.map(|s| s.rows(sy));
+        sides.iter().map(|side| {
+            let mut c = [0.0; 3];
+            if side.fog < 1.0 {
+                c = [0, 1, 2].map(|c| Side::mix(top, side.clear[c], c));
+            }
+            if let (Some((a, b, f)), Some(at)) = (soft, side.soft) && side.fog > 0.0 {
+                c = [0, 1, 2].map(|i| {
+                    let (a, b) = (Side::mix(a, at, i), Side::mix(b, at, i));
+                    c[i] + (a + (b - a) * f - c[i]) * side.fog
+                });
+            }
+            pack(paint(c, side.fog, Lit { shine: side.lit.shine + gleam, ..side.lit }), bgra)
+        }).collect()
+    };
+    // As duas últimas linhas de `flank`: várias linhas da tela caem entre as mesmas duas.
+    let mut flanks: [(usize, Vec<u64>); 2] = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
+    // O miolo na linha `i` da imagem desfocada, e as duas últimas linhas dele, como em `flanks`.
+    let core = |soft: &Backdrop, i: usize| -> Vec<u64> {
+        let sy = (i as f32 + 0.5) * soft.down as f32 - 0.5 + soft.y as f32;
+        let gleam = sheen((sy - cy) / ZOOM);
+        let (first, last) = (soft.at(zx(origin.0 + m0), soft.x, soft.w) as usize, soft.at(zx(origin.0 + m1 - 1), soft.x, soft.w) as usize + 1);
+        let line = &soft.px[i * soft.w as usize * 4..][..soft.w as usize * 4];
+        // Uma a mais no fim, para sempre haver a vizinha da direita.
+        (first..=last + 1).map(|x| {
+            let p = &line[x.min(soft.w as usize - 1) * 4..][..3];
+            pack(paint([p[0] as f32, p[1] as f32, p[2] as f32], 1.0, Lit { shine: gleam, pass: 1.0 }), bgra)
+        }).collect()
+    };
+    let mut cores: [(usize, Vec<u64>); 2] = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
     let data = pm.data_mut();
     for y in plate.t.max(0)..plate.b.min(ph) {
         let py = (y - plate.t) as f32 + 0.5 - hh;
-        let sy = (origin.1 + y) as f32;
+        let (sy, gleam) = (zy(origin.1 + y), sheen(py));
+        let over = |l: Lit| Lit { shine: l.shine + gleam, ..l };
         let row = &mut data[(y * pw) as usize * 4..((y + 1) * pw) as usize * 4];
-        let straight = !sides.is_empty() && py.abs() <= hh - relief;
+        let straight = !sides.is_empty() && py.abs() <= hh - reach;
         if straight {
-            let (a, b, f) = back.rows(sy);
-            let soft = frost.map(|s| s.rows(sy));
-            for side in &sides {
-                let mut c = [0.0; 3];
-                if side.fog < 1.0 {
-                    c = [0, 1, 2].map(|c| Side::mix(a, b, f, side.clear[c], c));
-                }
-                if let (Some((a, b, f)), Some(at)) = (soft, side.soft) && side.fog > 0.0 {
-                    c = [0, 1, 2].map(|i| c[i] + (Side::mix(a, b, f, at, i) - c[i]) * side.fog);
-                }
-                finish(c, side.fog, side.shine, 1.0, &mut row[side.x * 4..][..4]);
+            let v = back.at(sy, back.y, back.h);
+            around(&mut flanks, v as usize, back.h as usize - 1, flank);
+            let f = (v.fract() * 256.0) as u64;
+            for (side, (&p, &q)) in sides.iter().zip(flanks[0].1.iter().zip(&flanks[1].1)) {
+                row[side.x * 4..][..4].copy_from_slice(&between(p, q, f));
             }
         }
         let ends = if straight { (0..0).chain(0..0) } else { (x0..m0).chain(m1..x1) };
@@ -335,7 +418,7 @@ pub fn pane(pm: &mut PixmapMut, plate: &Plate, origin: (i32, i32), glaze: &Glaze
             if cover <= 0.0 {
                 continue;
             }
-            let sx = (origin.0 + x) as f32;
+            let sx = zx(origin.0 + x);
             let (d, nx, ny) = dome(px, py, hw, hh, relief, radius);
             let d = d.max(0.0);
             let s = bend(d);
@@ -353,54 +436,84 @@ pub fn pane(pm: &mut PixmapMut, plate: &Plate, origin: (i32, i32), glaze: &Glaze
                 let soft = f.color(sx - nx * s, sy - ny * s);
                 c = [0, 1, 2].map(|i| c[i] + (soft[i] - c[i]) * fog);
             }
-            finish(c, fog, shine(inside, d, nx, ny), cover, &mut row[x as usize * 4..][..4]);
+            finish(c, fog, over(lit(inside, d, nx, ny)), cover, &mut row[x as usize * 4..][..4]);
         }
         if m0 < m1 {
             let d = hh - py.abs();
             let (s, ny) = (bend(d), py.signum());
-            let glint = shine(d, d, 0.0, ny);
+            let glint = over(lit(d, d, 0.0, ny));
             // Uma linha da imagem de trás já misturada na vertical (cada cor no seu desvio), e aí só
             // a mistura na horizontal.
-            let xs = (origin.0 + m0, origin.0 + m1 - 1);
+            // As cores saem prontas na resolução da foto; por pixel sobra só misturar duas vizinhas.
+            let xs = (zx(origin.0 + m0), zx(origin.0 + m1 - 1));
             let fog = if frost.is_some() { frosted(d, bezel) } else { 0.0 };
-            let outs = row[m0 as usize * 4..m1 as usize * 4].chunks_exact_mut(4);
-            match frost {
+            let sy = SPREAD.map(|k| sy - ny * s * k);
+            let (img, first) = match frost {
+                Some(soft) if d >= deep => {
+                    let v = soft.at(sy[1], soft.y, soft.h);
+                    around(&mut cores, v as usize, soft.h as usize - 1, |i| core(soft, i));
+                    let f = (v.fract() * 256.0) as u64;
+                    packed.clear();
+                    packed.extend(cores[0].1.iter().zip(&cores[1].1).map(|(&p, &q)| level(p, q, f)));
+                    line.clear();
+                    (soft, soft.at(xs.0, soft.x, soft.w) as usize)
+                }
                 Some(soft) if fog > 0.0 => {
-                    let b = soft.row(xs, SPREAD.map(|k| sy - ny * s * k), &mut haze);
-                    if d >= bezel {
-                        // Miolo: sem desvio nem brilho, só o desfocado com a tinta. É quase o painel
-                        // inteiro, então a conta é em inteiros (cor em 8.8, peso em 0..256).
-                        let flat: Vec<[u32; 3]> = haze.iter().map(|p| [0, 1, 2].map(|i| ((p[i] * (1.0 - ta) + tone[i] * ta).clamp(0.0, 255.0) * 256.0) as u32)).collect();
-                        let (r, g) = if bgra { (0, 2) } else { (2, 0) };
-                        let start = ((xs.0 as f32 - soft.x as f32 + 0.5) / soft.down as f32 - 0.5 - b as f32) * 256.0;
-                        let (start, step, end) = (start.round() as i32, 256 / soft.down, (flat.len() as i32 - 2) * 256);
-                        for (i, out) in (0..).zip(outs) {
-                            let at = (start + i * step).clamp(0, end) as usize;
-                            let (p, q, f) = (&flat[at >> 8], &flat[(at >> 8) + 1], (at & 255) as u32);
-                            let one = |i: usize| ((p[i] * (256 - f) + q[i] * f + 32768) >> 16).min(255) as u8;
-                            out.copy_from_slice(&[one(r), one(1), one(g), 255]);
-                        }
-                    } else if fog < 1.0 {
-                        let a = back.row(xs, SPREAD.map(|k| sy - ny * s * k), &mut line);
-                        for (x, out) in (xs.0..).zip(outs) {
-                            let (p, q) = (back.along(a, &line, x), soft.along(b, &haze, x));
-                            finish([0, 1, 2].map(|c| p[c] + (q[c] - p[c]) * fog), fog, glint, 1.0, out);
-                        }
-                    } else {
-                        for (x, out) in (xs.0..).zip(outs) {
-                            finish(soft.along(b, &haze, x), fog, glint, 1.0, out);
-                        }
-                    }
+                    let begin = soft.row(xs, sy, &mut haze);
+                    let first = back.row(xs, sy, &mut line);
+                    back.blend(first, &mut line, soft, begin, &haze, fog);
+                    (back, first)
                 }
-                _ => {
-                    let a = back.row(xs, SPREAD.map(|k| sy - ny * s * k), &mut line);
-                    for (x, out) in (xs.0..).zip(outs) {
-                        finish(back.along(a, &line, x), fog, glint, 1.0, out);
-                    }
-                }
+                _ => (back, back.row(xs, sy, &mut line)),
+            };
+            if !line.is_empty() {
+                packed.clear();
+                packed.extend(line.iter().map(|&c| pack(paint(c, fog, glint), bgra)));
+            }
+            let start = ((xs.0 - img.x as f32 + 0.5) / img.down as f32 - 0.5 - first as f32) * 65536.0;
+            let (start, step) = (start.round() as i32, (ZOOM / img.down as f32 * 65536.0).round() as i32);
+            let end = (packed.len() as i32 - 2) << 16;
+            for (i, out) in (0..).zip(row[m0 as usize * 4..m1 as usize * 4].chunks_exact_mut(4)) {
+                let at = (start + i * step).clamp(0, end) as usize;
+                out.copy_from_slice(&between(packed[at >> 16], packed[(at >> 16) + 1], (at >> 8 & 255) as u64));
             }
         }
     }
+}
+
+/// Deixa em `kept` as linhas `i` e `i + 1` (no máximo `last`), fazendo com `make` só as que faltam.
+fn around(kept: &mut [(usize, Vec<u64>); 2], i: usize, last: usize, make: impl Fn(usize) -> Vec<u64>) {
+    if kept[0].0 == i {
+        return;
+    }
+    kept.swap(0, 1);
+    if kept[0].0 != i {
+        kept[0] = (i, make(i));
+    }
+    let next = (i + 1).min(last);
+    kept[1] = (next, make(next));
+}
+
+/// Uma cor em um número só: três faixas de 21 bits, cada uma com o canal em 8.5 (sobra lugar para
+/// multiplicar por um peso de 0 a 256). Já na ordem de saída.
+fn pack(c: [f32; 3], bgra: bool) -> u64 {
+    let [b, g, r] = c.map(|v| (v.clamp(0.0, 255.0) * 32.0) as u64);
+    if bgra { b | g << 21 | r << 42 } else { r | g << 21 | b << 42 }
+}
+
+/// Mistura duas cores de [`pack`] sem perder a precisão a mais.
+#[inline]
+fn level(p: u64, q: u64, f: u64) -> u64 {
+    const LANE: u64 = (1 << 13) - 1;
+    ((p * (256 - f) + q * f) >> 8) & (LANE | LANE << 21 | LANE << 42)
+}
+
+/// Mistura duas cores de [`pack`] e devolve o pixel pronto; `f`: peso da segunda, 0..256.
+#[inline]
+fn between(p: u64, q: u64, f: u64) -> [u8; 4] {
+    const HALF: u64 = 4096 | 4096 << 21 | 4096 << 42;
+    let v = p * (256 - f) + q * f + HALF;
+    [(v >> 13) as u8, (v >> 34) as u8, (v >> 55) as u8, 255]
 }
 
 #[cfg(test)]
@@ -413,7 +526,7 @@ mod tests {
         let w = 24.0;
         assert!(shift(0.0, w) > 0.9 * w);
         assert!(shift(3.0, w) > shift(8.0, w) && shift(8.0, w) > shift(16.0, w));
-        assert!(shift(23.0, w) < 0.2, "chega ao plano sem degrau");
+        assert!(shift(23.0, w) < 0.4, "chega ao plano sem degrau");
         assert_eq!(shift(24.0, w), 0.0);
     }
 
@@ -457,7 +570,7 @@ mod tests {
         paint(&mut pm.as_mut(), &plate, (0, 0), &b, [0, 0, 0, 0], false);
         let at = |x: usize, y: usize| pm.data()[(y * 300 + x) * 4];
         assert_eq!(at(150, 50), 200, "meio sem desvio nem brilho");
-        assert!(at(150, 3) >= 200, "a borda mostra o que está bem mais para dentro");
+        assert!(at(150, 3) >= 150, "a borda mostra o que está bem mais para dentro");
         assert_eq!(pm.data()[3], 0, "canto arredondado transparente");
     }
 
@@ -467,6 +580,17 @@ mod tests {
         let mut pm = Pixmap::new(200, 60).unwrap();
         let plate = Plate { l: -5, t: -5, r: 220, b: 80, radius: 20.0 };
         paint(&mut pm.as_mut(), &plate, (-500, 4000), &b, [30, 30, 34, 70], true);
+    }
+
+    #[test]
+    fn cor_empacotada_vai_e_volta() {
+        let (a, b) = (pack([255.0, 0.0, 128.0], true), pack([255.0, 255.0, 0.0], true));
+        assert_eq!(between(a, b, 0), [255, 0, 128, 255]);
+        assert_eq!(between(a, b, 256), [255, 255, 0, 255]);
+        assert_eq!(between(a, b, 128), [255, 128, 64, 255], "uma faixa não vaza na outra");
+        assert_eq!(between(pack([1.0, 2.0, 3.0], false), 0, 0), [3, 2, 1, 255]);
+        assert_eq!((level(a, b, 0), level(a, b, 256)), (a, b));
+        assert_eq!(between(level(a, b, 128), 0, 0), [255, 128, 64, 255]);
     }
 
     /// Pontas (ponto a ponto) e meio (linha a linha) têm de dar a mesma imagem na emenda.
@@ -496,11 +620,13 @@ mod tests {
             let glaze = Glaze { back: &clear, frost: Some(&soft), tint: [0; 4], light: false, bezel: Some(20.0), bgra: true };
             pane(&mut pm.as_mut(), &plate, (0, 0), &glaze);
             let at = |x: usize, y: usize| pm.data()[(y * 300 + x) * 4];
-            assert_eq!((at(150, 200), at(150, 32), at(32, 200)), (80, 80, 80), "miolo fosco");
-            assert!(at(150, 12) >= 200 && at(12, 200) >= 200, "ponta nítida");
+            let core = at(150, 200);
+            assert!((70..80).contains(&core), "miolo fosco, um pouco mais escuro que o fundo: {core}");
+            assert_eq!((at(150, 300), at(42, 300)), (core, core), "miolo todo igual");
+            assert!(at(150, 12) >= 150 && at(12, 200) >= 150, "ponta nítida");
             assert_eq!(pm.data()[(5 * 300 + 150) * 4 + 3], 40, "sombra fora da placa intacta");
-            // Nenhum pulo de brilho onde as pontas encontram o meio (relevo = max(borda, raio) + 1).
-            let cap = 10 + radius.max(20.0) as usize + 1;
+            // Nenhum pulo de brilho onde as pontas encontram o meio (`FROST` ou raio, + 1).
+            let cap = 10 + radius.max(20.0 * FROST.1) as usize + 1;
             for y in 10..390 {
                 assert!((at(cap - 1, y) as i32 - at(cap, y) as i32).abs() <= 3, "raio {radius}, linha {y}");
             }

@@ -384,8 +384,12 @@ fn render() -> Option<Shot> {
         crate::glass::soften(&mut b, crate::config::glass_blur(), crate::config::glass_sat() / 100.0, crate::config::glass_bright() * 2.55);
         Arc::new(b)
     });
+    let sharp = clear.is_some().then(|| c.px.clone());
     crate::glass::finish(&mut c.px, c.w as usize, c.h as usize);
-    let frost = clear.is_some().then(|| Arc::new(crate::lens::Backdrop { px: c.px.clone(), w: c.w, h: c.h, x: c.area.left, y: c.area.top, down: DOWN }));
+    let frost = sharp.map(|mut px| {
+        crate::glass::frost_over(&mut px, &c.px);
+        Arc::new(crate::lens::Backdrop { px, w: c.w, h: c.h, x: c.area.left, y: c.area.top, down: DOWN })
+    });
     let made = MADE.fetch_add(1, Ordering::AcqRel) + 1;
     Some(Shot { px: c.px, clear, frost, w: c.w, h: c.h, x: c.area.left, y: c.area.top, made })
 }

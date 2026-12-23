@@ -900,15 +900,16 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         Ok(new) => new,
         Err(same) => return Some(same),
     };
+    let sharp = want.frost.then(|| small.clone());
     if want.glass || want.frost {
         finish(&mut small, bw as usize, bh as usize);
     }
     let soft = |px: Vec<u8>| std::sync::Arc::new(Backdrop { px, w: bw, h: bh, x: sx0, y: sy0, down: DOWN });
-    let (frost, px) = match (want.frost, want.glass) {
-        (true, true) => (Some(soft(small.clone())), small),
-        (true, false) => (Some(soft(small)), Vec::new()),
-        (false, _) => (None, small),
-    };
+    let frost = sharp.map(|mut px| {
+        frost_over(&mut px, &small);
+        soft(px)
+    });
+    let px = if want.glass { small } else { Vec::new() };
     Some(Shot::New(Capture { seen, clear, frost, px, w: bw, h: bh, x: sx0, y: sy0 }))
 }
 
@@ -944,6 +945,14 @@ fn shrink_by<const D: usize>(full: &[u8], w: i32, h: i32) -> (Vec<u8>, i32, i32)
         }
     }
     (out, sw as i32, sh as i32)
+}
+
+/// O miolo do vidro de um painel: `px` (nítida) coberta pela mesma imagem desfocada. Sobra um pouco
+/// da nítida, e é o que faz o miolo parecer vidro e não só um borrão.
+pub fn frost_over(px: &mut [u8], blurred: &[u8]) {
+    for (p, b) in px.iter_mut().zip(blurred) {
+        *p = ((*p as u32 * 56 + *b as u32 * 200 + 128) >> 8) as u8;
+    }
 }
 
 /// Desfoque, saturação e brilho escolhidos nas Configurações, numa imagem BGRA já reduzida.

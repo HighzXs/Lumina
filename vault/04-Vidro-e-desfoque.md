@@ -78,7 +78,7 @@ Chave `liquid_glass=1`. Padrao desligado.
 **Dock: lente de verdade (`lens.rs`).** O fundo do dock e uma placa de vidro de borda curva (superelipse). Cada
 ponto da borda (`BEZEL` = 42% da altura) mostra a imagem de tras em outro lugar, pelo desvio da lei de Snell
 (`shift`, indice 1,5), com o azul dobrando um pouco mais que o vermelho (`SPREAD`) e brilho conforme o lado para
-onde a borda aponta (`LIGHT`). No meio o vidro e plano. `dome` da o relevo das pontas (pilula esticada ate o canto
+onde a borda aponta (`LIGHT`). No meio o vidro so amplia de leve (`ZOOM`). `dome` da o relevo das pontas (pilula esticada ate o canto
 real: sem vinco nem risco). Entre as pontas a borda e reta, entao a conta e por linha: ~1,4 ms por quadro.
 
 - E desenhada na imagem dos icones (`render::draw_back`), nao na janela de vidro: acompanha o zoom no mesmo
@@ -97,7 +97,7 @@ plano de fundo; quadros atrasados 7-8 -> 8-12 em ~170; desenho p95 8-9 -> 12-15 
 nucleo: 0,9 sem lente; 2,5 com o fundo parado; ~21 com tudo mudando atras (video).
 
 **Paineis (Central, calendario, lancador...): a mesma lente (`lens::pane`, `panel::glaze`).** Diferencas do dock:
-- Borda curva de largura fixa (`BEZEL` 28 px; cartoes `CARD_BEZEL` 16 px), nao proporcional a altura.
+- Borda curva de largura fixa (`BEZEL` 34 px; cartoes `CARD_BEZEL` 19 px), nao proporcional a altura.
 - A ponta mostra o fundo quase nitido e distorcido; dali para dentro passa ao fundo bem desfocado (`Glaze::frost`,
   `frosted`), para o texto continuar legivel. A ponta tambem leva menos tinta.
 - Cada cartao da Central e uma placa de vidro propria, desenhada junto com o fundo.
@@ -107,7 +107,19 @@ nucleo: 0,9 sem lente; 2,5 com o fundo parado; ~21 com tudo mudando atras (video
 - Sem imagem do fundo (`Dwm`, `Solid`, ou antes da primeira foto) continua o brilho pintado (`glass_sheen`). No efeito
   Bloco a animacao de abrir ainda usa a pintura e a lente entra no fim.
 
-Medido: ~5 ms por fundo (340x420 com 6 cartoes, ou 680x600). Falta medir por mais tempo com video atras do painel.
+Medido: 5 a 6,5 ms por fundo (340x420 com 6 cartoes, ou 680x600). Falta medir por mais tempo com video atras do painel.
+
+**Vidro mais forte (2026-12-23).** O dono via pouca distorcao na borda e um borrao comum no centro. O que mudou:
+- `CURVE` 2,5 (era 4) espalha a curva pela borda toda, e `GAP` 1,8 (era 1) faz a ponta mostrar o fundo espelhado.
+- Brilho nos dois cantos opostos (cima-esquerda e baixo-direita), reflexo em toda a volta na ponta e uma linha escura a
+  3 px da borda, que da espessura.
+- Centro: ampliacao (`ZOOM`), cor mais viva (`VIVID`), reflexo leve em cima (`SHEEN`) e, nos paineis, 22% da imagem nitida
+  por baixo do desfoque (`glass::frost_over`), para as formas de tras aparecerem.
+- Leitura do texto: `CALM` escurece fundo claro no tema escuro (e o contrario no claro).
+- Peso: as cores saem prontas na resolucao da foto (`pack`) e por pixel sobra uma mistura de duas vizinhas (`between`).
+  Comparado na mesma hora com a versao anterior: dock 2,2 -> 1,6 ms; painel com 6 cartoes 4,9 -> 6,4; painel 680x600 igual.
+- Fontes: kube.io/blog/liquid-glass-css-svg (perfis de borda e Snell), Prismal TECHNICAL.md (perfil em arco, reflexo na
+  ponta) e `@ybouane/liquidglass` (centro ampliado, nitido misturado com desfocado).
 
 **Barra do topo:** ainda so pintura (`liquid_sheen`).
 
