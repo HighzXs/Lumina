@@ -2251,11 +2251,17 @@ fn main() -> windows::core::Result<()> {
                     DispatchMessageW(&msg);
                     stall::end(at, msg.message, msg.wParam.0, Some(msg.hwnd));
                 }
+                if docks_animating() {
+                    stall::dock_frame();
+                } else {
+                    stall::dock_rest();
+                }
                 let at = stall::begin(0);
                 step_docks();
                 stall::end(at, 0, 0, None);
                 minimize::wait_frame();
             } else {
+                stall::dock_rest();
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }

@@ -101,6 +101,52 @@ pub fn start() {
     });
 }
 
+/// Quadros da animação do dock em andamento (zoom do mouse, subir e descer): espera entre um e outro.
+static GAPS: std::sync::Mutex<(Option<std::time::Instant>, Vec<f32>)> = std::sync::Mutex::new((None, Vec::new()));
+
+/// Um quadro do dock vai ser desenhado agora.
+pub fn dock_frame() {
+    let Ok(mut g) = GAPS.lock() else { return };
+    let now = std::time::Instant::now();
+    if let Some(last) = g.0.replace(now)
+        && g.1.len() < 3600
+    {
+        g.1.push((now - last).as_secs_f32() * 1000.0);
+    }
+}
+
+/// O dock parou de animar: registra se perdeu quadros. Perdas pequenas não passam de [`SLOW_MS`], mas
+/// quem está com o mouse em cima sente.
+pub fn dock_rest() {
+    let Ok(mut g) = GAPS.lock() else { return };
+    if g.0.take().is_none() {
+        return;
+    }
+    let gaps = std::mem::take(&mut g.1);
+    drop(g);
+    if let Some(text) = lost_frames(&gaps) {
+        crate::log::line(&format!("mouse no dock: {text} | {}", crate::load::snapshot()));
+    }
+}
+
+/// Resumo de uma animação que perdeu quadros; `None` = foi lisa. O normal é a espera do meio, seja
+/// qual for a taxa da tela.
+fn lost_frames(gaps: &[f32]) -> Option<String> {
+    if gaps.len() < 15 {
+        return None;
+    }
+    let mut sorted = gaps.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let (usual, worst) = (sorted[sorted.len() / 2], sorted[sorted.len() - 1]);
+    let late = gaps.iter().filter(|g| **g > usual * 1.5).count();
+    let total: f32 = gaps.iter().sum();
+    // Uma espera do meio acima de 25 ms é a animação inteira devagar.
+    (late * 20 >= gaps.len() || worst >= 50.0 || usual > 25.0).then(|| {
+        let rate = gaps.len() as f32 * 1000.0 / total;
+        format!("{} quadros em {total:.0} ms ({rate:.0}/s), {late} atrasados, pior {worst:.0} ms", gaps.len())
+    })
+}
+
 /// A thread do dock atende mensagens agora? (WM_NULL com 100 ms de prazo.)
 fn answers() -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -165,6 +211,21 @@ fn class(hwnd: Option<HWND>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn so_registra_animacao_que_perdeu_quadros() {
+        let smooth = [16.7f32; 60];
+        assert!(lost_frames(&smooth).is_none());
+        assert!(lost_frames(&[8.3; 60]).is_none(), "tela de 120 Hz");
+        assert!(lost_frames(&[33.0; 5]).is_none(), "curta demais");
+        let mut late = smooth;
+        late[..4].fill(33.0);
+        assert!(lost_frames(&late).unwrap().contains("4 atrasados"));
+        let mut one = smooth;
+        one[10] = 80.0;
+        assert!(lost_frames(&one).unwrap().contains("pior 80 ms"));
+        assert!(lost_frames(&[33.0; 60]).is_some(), "a 30 quadros/s o tempo todo");
+    }
 
     #[test]
     fn diz_a_etapa_mais_demorada() {
