@@ -84,3 +84,6 @@ esconder a barra do Windows sem esperar o Explorer (`ShowWindowAsync`); thread d
 alivio com programa pesado ([[07-Integracao-com-o-otimizador]]); desfoque proprio como padrao.
 **Aberto:** ao abrir painel, raramente (3 em ~40 no dia) o envio do 3o ou 4o quadro para 80 a 700 ms. Nao reproduzido em 207
 aberturas imitadas; foto da tela, brilho por DDC/CI e leitura da NVIDIA testados isolados e descartados.
+
+## Menu do Kaspersky na bandeja (2026-12-26)
+O botao direito nao abria o menu: o icone dele e versao 3 e o dock so mandava `WM_CONTEXTMENU` (e `NIN_SELECT`) a partir da 4. O Explorer manda ja na 3. Confirmado no proprio Kaspersky; ver `tray::click_messages`.

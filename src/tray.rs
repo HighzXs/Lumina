@@ -21,6 +21,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, w};
 
+#[derive(Clone, Copy)]
 pub enum TrayButton {
     Left,
     Right,
@@ -246,6 +247,17 @@ pub fn icons() -> Vec<TrayIcon> {
     })
 }
 
+/// O que o Explorer manda ao app em cada clique. `NIN_SELECT` e `WM_CONTEXTMENU` valem já na versão 3,
+/// embora a documentação só fale da 4: o Kaspersky (versão 3) só abre o menu com o segundo.
+fn click_messages(button: TrayButton, version: u32) -> &'static [u32] {
+    let all: &[u32] = match button {
+        TrayButton::Left => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+        TrayButton::Right => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
+        TrayButton::Double => return &[WM_LBUTTONDBLCLK],
+    };
+    if version >= 3 { all } else { &all[..2] }
+}
+
 /// Imita o clique da barra do Windows no ícone `index` de `icons()`. `anchor` em coordenadas de
 /// tela (os apps com versão 4 usam para posicionar o menu).
 pub fn click(index: usize, button: TrayButton, anchor: POINT) {
@@ -266,11 +278,7 @@ pub fn click(index: usize, button: TrayButton, anchor: POINT) {
         // Clique vindo do painel Bandeja: o menu do app abre por cima e o painel fica.
         crate::panel::allow_guest(pid);
     }
-    let msgs: &[u32] = match button {
-        TrayButton::Left => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
-        TrayButton::Right => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
-        TrayButton::Double => &[WM_LBUTTONDBLCLK],
-    };
+    let msgs = click_messages(button, version);
     if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd) }.as_bool() {
         crate::log::line(&format!("bandeja: o app do ícone {index} não responde (hwnd {h:#x})"));
     }
@@ -281,10 +289,6 @@ pub fn click(index: usize, button: TrayButton, anchor: POINT) {
             let lp = (m as u16 as u32 | ((uid as u16 as u32) << 16)) as i32 as isize;
             (wp, lp)
         } else {
-            // Versão antiga só conhece as mensagens de mouse.
-            if m == NIN_SELECT || m == WM_CONTEXTMENU {
-                continue;
-            }
             (uid as usize, m as isize)
         };
         unsafe {
@@ -736,5 +740,20 @@ fn render_icon(hicon: HICON, px: u32) -> Option<Pixmap> {
             p[2] = b;
         }
         Pixmap::from_vec(out, IntSize::from_wh(px, px)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versao_3_tambem_recebe_o_pedido_de_menu() {
+        for v in [3, NOTIFYICON_VERSION_4] {
+            assert_eq!(click_messages(TrayButton::Right, v), [WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]);
+            assert_eq!(click_messages(TrayButton::Left, v), [WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT]);
+        }
+        assert_eq!(click_messages(TrayButton::Right, 0), [WM_RBUTTONDOWN, WM_RBUTTONUP]);
+        assert_eq!(click_messages(TrayButton::Left, 0), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
     }
 }
