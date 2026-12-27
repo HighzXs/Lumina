@@ -829,6 +829,7 @@ const LENS_DOWN: i32 = 2;
 
 /// Imagem da lente a partir da tela lida (BGRA `w` x `h`, canto em `x`, `y`). `strength`: 0..100.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn lens_image(full: &[u8], w: i32, h: i32, x: i32, y: i32, strength: f32, sat: f32, bright: f32) -> Backdrop {
     let (px, w, h) = shrink_by::<{ LENS_DOWN as usize }>(full, w, h);
     let mut back = Backdrop { px, w, h, x, y, down: LENS_DOWN };
@@ -881,42 +882,45 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
     let within = |b: RECT| RECT {
         left: snap((r.left - pad_x).max(b.left), b.left),
         top: snap((r.top - pad_y).max(b.top), b.top),
-        right: (r.right + pad_x).min(b.right),
-        bottom: (r.bottom + pad_y).min(b.bottom),
+        // Lados múltiplos da grade: a placa só reduz blocos inteiros.
+        right: (snap(r.right + pad_x + DOWN - 1, b.left)).min(b.right),
+        bottom: (snap(r.bottom + pad_y + DOWN - 1, b.top)).min(b.bottom),
     };
     let sized = |a: RECT| a.right - a.left >= DOWN && a.bottom - a.top >= DOWN;
-    // Lida em tamanho cheio e reduzida pela média de cada bloco: o StretchBlt antigo pegava um
-    // pixel de cada 16, e texto ou bordas atrás do dock piscavam.
+    // Reduzida pela média de cada bloco: o StretchBlt antigo pegava um pixel de cada 16, e texto ou
+    // bordas atrás do dock piscavam. A lente usa 1/2 do tamanho; o resto (e a lente aliviando), 1/4.
+    let down = if lens && !want.tight { LENS_DOWN } else { DOWN };
     let (strength, sat, bright) = (crate::config::glass_blur(), crate::config::glass_sat() / 100.0, crate::config::glass_bright() * 2.55);
-    let read = |full: &[u8], a: RECT| {
+    let read = |part: Vec<u8>, a: RECT| {
         let (sx0, sy0, sw, sh) = (a.left, a.top, a.right - a.left, a.bottom - a.top);
+        let (w, h) = ((sw + down - 1) / down, (sh + down - 1) / down);
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
         (sx0, sy0, sw, sh, lens, want.tight, strength as i32, (sat * 100.0) as i32, bright as i32).hash(&mut hash);
-        full.hash(&mut hash);
+        part.hash(&mut hash);
         let now = hash.finish();
         // Só o acompanhamento repete fotos do mesmo lugar.
         if !want.first && now == want.seen {
             return Err(Shot::Same);
         }
-        let clear = lens.then(|| {
-            std::sync::Arc::new(if want.tight {
-                let (px, w, h) = shrink(full, sw, sh);
-                let mut back = Backdrop { px, w, h, x: sx0, y: sy0, down: DOWN };
-                soften(&mut back, strength, sat, bright);
-                back
-            } else {
-                lens_image(full, sw, sh, sx0, sy0, strength, sat, bright)
-            })
-        });
-        Ok((now, clear, (want.glass || want.frost).then(|| shrink(full, sw, sh)).unwrap_or_default()))
+        let small = match (want.glass || want.frost, down == DOWN) {
+            (false, _) => Default::default(),
+            (true, true) => (if lens { part.clone() } else { Vec::new() }, w, h),
+            (true, false) => shrink_by::<{ (DOWN / LENS_DOWN) as usize }>(&part, w, h),
+        };
+        if !lens {
+            return Ok((now, None, (part, w, h)));
+        }
+        let mut back = Backdrop { px: part, w, h, x: sx0, y: sy0, down };
+        soften(&mut back, strength, sat, bright);
+        Ok((now, Some(std::sync::Arc::new(back)), small))
     };
     // Pela placa de vídeo (`screen.rs`); sem ela, o `BitBlt`, que para o compositor.
     let fast = Some(within(monitor)).filter(|a| sized(*a) && !want.slow).and_then(|a| {
         if want.fresh {
             (0..2).for_each(|_| drop(unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }));
         }
-        Some((crate::screen::read(monitor, a)?, a))
+        Some((crate::screen::read(monitor, a, down)?, a))
     });
     let area = match &fast {
         Some((_, a)) => *a,
@@ -926,7 +930,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         return None;
     }
     let (sx0, sy0, sw, sh) = (area.left, area.top, area.right - area.left, area.bottom - area.top);
-    let got = if let Some((px, a)) = fast { read(&px, a) } else { unsafe {
+    let got = if let Some((px, a)) = fast { read(px, a) } else { unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let info = BITMAPINFO {
@@ -946,7 +950,11 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
             Ok(dib) if !bits.is_null() => {
                 let old = SelectObject(mem, dib.into());
                 let done = BitBlt(mem, 0, 0, sw, sh, Some(screen), sx0, sy0, SRCCOPY).is_ok();
-                let small = done.then(|| read(std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize), area));
+                let small = done.then(|| {
+                    let full = std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize);
+                    let part = if down == DOWN { shrink(full, sw, sh).0 } else { shrink_by::<{ LENS_DOWN as usize }>(full, sw, sh).0 };
+                    read(part, area)
+                });
                 SelectObject(mem, old);
                 let _ = DeleteObject(dib.into());
                 small
@@ -1037,7 +1045,8 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize, sat: f32, bright: f32)
     }
     let mut a: Vec<u16> = px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|c| (p[c] as f32 * FRAC) as u16)).collect();
     let mut b = vec![0u16; a.len()];
-    for _ in 0..3 {
+    // Raio 0 (lente com pouco desfoque) só acerta as cores.
+    for _ in 0..if radius > 0 { 3 } else { 0 } {
         blur_rows(&a, &mut b, w, h, radius);
         blur_cols(&b, &mut a, w, h, radius);
     }
@@ -1051,9 +1060,10 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize, sat: f32, bright: f32)
                 let f = |c: f32| gray + (c - gray) * sat + bright;
                 (cb, cg, cr) = (f(cb), f(cg), f(cr));
             }
-            // floor(v + d), d espalhado em (0, 1): na média dá v, sem degraus.
+            // floor(v + d), d espalhado em (0, 1): na média dá v, sem degraus. O `as u8` já corta a
+            // fração e prende em 0..255 (`floor` aqui vira chamada de função e pesa).
             let d = (BAYER[y & 3][x & 3] as f32 + 0.5) / 16.0;
-            let q = |c: f32| (c + d).floor().clamp(0.0, 255.0) as u8;
+            let q = |c: f32| (c + d) as u8;
             let o = (y * w + x) * 4;
             (px[o], px[o + 1], px[o + 2]) = (q(cb), q(cg), q(cr));
         }
@@ -1062,17 +1072,23 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize, sat: f32, bright: f32)
 
 /// Caixa horizontal de raio `r` (3 canais seguidos por pixel), borda repetida.
 fn blur_rows(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
-    let n = (2 * r + 1) as u32;
+    let inv = 1.0 / (2 * r + 1) as f32;
     let last = w as isize - 1;
-    for y in 0..h {
-        let row = &src[y * w * 3..(y + 1) * w * 3];
-        let out = &mut dst[y * w * 3..(y + 1) * w * 3];
-        for c in 0..3 {
-            let at = |i: isize| row[i.clamp(0, last) as usize * 3 + c] as u32;
-            let mut sum: u32 = (-(r as isize)..=r as isize).map(at).sum();
-            for x in 0..w {
-                out[x * 3 + c] = ((sum + n / 2) / n) as u16;
-                sum = sum + at((x + r + 1) as isize) - at(x as isize - r as isize);
+    for (row, out) in src.chunks_exact(w * 3).zip(dst.chunks_exact_mut(w * 3)).take(h) {
+        let at = |i: isize| {
+            let i = i.clamp(0, last) as usize * 3;
+            [row[i] as i32, row[i + 1] as i32, row[i + 2] as i32]
+        };
+        let mut sum = [0i32; 3];
+        for k in -(r as isize)..=r as isize {
+            let p = at(k);
+            (0..3).for_each(|c| sum[c] += p[c]);
+        }
+        for (x, o) in out.chunks_exact_mut(3).enumerate() {
+            let (add, sub) = (at((x + r + 1) as isize), at(x as isize - r as isize));
+            for c in 0..3 {
+                o[c] = (sum[c] as f32 * inv + 0.5) as i32 as u16;
+                sum[c] += add[c] - sub[c];
             }
         }
     }
@@ -1080,21 +1096,22 @@ fn blur_rows(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
 
 /// Caixa vertical: soma por coluna, percorrendo as linhas em ordem (lê a memória na sequência).
 fn blur_cols(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
-    let n = (2 * r + 1) as u32;
+    // Multiplicar pelo inverso (e não dividir) deixa o compilador fazer 4 colunas por vez.
+    let inv = 1.0 / (2 * r + 1) as f32;
     let stride = w * 3;
-    let line = |y: isize| y.clamp(0, h as isize - 1) as usize * stride;
-    let mut sum = vec![0u32; stride];
+    let line = |y: isize| &src[y.clamp(0, h as isize - 1) as usize * stride..][..stride];
+    let mut sum = vec![0i32; stride];
     for k in -(r as isize)..=r as isize {
-        let o = line(k);
-        for (s, v) in sum.iter_mut().zip(&src[o..o + stride]) {
-            *s += *v as u32;
+        for (s, v) in sum.iter_mut().zip(line(k)) {
+            *s += *v as i32;
         }
     }
-    for y in 0..h {
-        let (add, sub, o) = (line((y + r + 1) as isize), line(y as isize - r as isize), y * stride);
-        for i in 0..stride {
-            dst[o + i] = ((sum[i] + n / 2) / n) as u16;
-            sum[i] = sum[i] + src[add + i] as u32 - src[sub + i] as u32;
+    for (y, out) in dst.chunks_exact_mut(stride).take(h).enumerate() {
+        let (add, sub) = (line((y + r + 1) as isize), line(y as isize - r as isize));
+        for (((o, s), a), b) in out.iter_mut().zip(&mut sum).zip(add).zip(sub) {
+            // SAFETY: a média fica entre 0 e 255 * FRAC, e cabe. Sem a checagem, o laço vira SIMD.
+            *o = unsafe { (*s as f32 * inv + 0.5).to_int_unchecked::<i32>() } as u16;
+            *s += *a as i32 - *b as i32;
         }
     }
 }
@@ -1154,6 +1171,136 @@ mod tests {
                 far.sort_unstable();
                 println!("{name}, aliviando {tight}: placa {:.1} ms (pior {:.1}), BitBlt {:.1} ms (pior {:.1}); diferentes: {} por mil (mediana)", fast[12], fast[24], slow[12], slow[24], far[12]);
                 assert!(far[0] <= 5, "as imagens não batem");
+            }
+        }
+        crate::screen::release();
+    }
+
+    /// A conta antiga (com divisão), para conferir a nova.
+    fn antigo(px: &mut [u8], w: usize, h: usize, radius: usize, sat: f32, bright: f32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut a: Vec<u16> = px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|c| (p[c] as f32 * FRAC) as u16)).collect();
+        let mut b = vec![0u16; a.len()];
+        for _ in 0..3 {
+            antigo_rows(&a, &mut b, w, h, radius);
+            antigo_cols(&b, &mut a, w, h, radius);
+        }
+        let adjust = sat != 1.0 || bright != 0.0;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let (mut cb, mut cg, mut cr) = (a[i] as f32 / FRAC, a[i + 1] as f32 / FRAC, a[i + 2] as f32 / FRAC);
+                if adjust {
+                    let gray = 0.114 * cb + 0.587 * cg + 0.299 * cr;
+                    let f = |c: f32| gray + (c - gray) * sat + bright;
+                    (cb, cg, cr) = (f(cb), f(cg), f(cr));
+                }
+                // floor(v + d), d espalhado em (0, 1): na média dá v, sem degraus.
+                let d = (BAYER[y & 3][x & 3] as f32 + 0.5) / 16.0;
+                let q = |c: f32| (c + d).floor().clamp(0.0, 255.0) as u8;
+                let o = (y * w + x) * 4;
+                (px[o], px[o + 1], px[o + 2]) = (q(cb), q(cg), q(cr));
+            }
+        }
+    }
+
+    fn antigo_rows(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
+        let n = (2 * r + 1) as u32;
+        let last = w as isize - 1;
+        for y in 0..h {
+            let row = &src[y * w * 3..(y + 1) * w * 3];
+            let out = &mut dst[y * w * 3..(y + 1) * w * 3];
+            for c in 0..3 {
+                let at = |i: isize| row[i.clamp(0, last) as usize * 3 + c] as u32;
+                let mut sum: u32 = (-(r as isize)..=r as isize).map(at).sum();
+                for x in 0..w {
+                    out[x * 3 + c] = ((sum + n / 2) / n) as u16;
+                    sum = sum + at((x + r + 1) as isize) - at(x as isize - r as isize);
+                }
+            }
+        }
+    }
+
+    fn antigo_cols(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
+        let n = (2 * r + 1) as u32;
+        let stride = w * 3;
+        let line = |y: isize| y.clamp(0, h as isize - 1) as usize * stride;
+        let mut sum = vec![0u32; stride];
+        for k in -(r as isize)..=r as isize {
+            let o = line(k);
+            for (s, v) in sum.iter_mut().zip(&src[o..o + stride]) {
+                *s += *v as u32;
+            }
+        }
+        for y in 0..h {
+            let (add, sub, o) = (line((y + r + 1) as isize), line(y as isize - r as isize), y * stride);
+            for i in 0..stride {
+                dst[o + i] = ((sum[i] + n / 2) / n) as u16;
+                sum[i] = sum[i] + src[add + i] as u32 - src[sub + i] as u32;
+            }
+        }
+    }
+
+    #[test]
+    fn desfoque_novo_igual_ao_antigo() {
+        let mut seed = 7u32;
+        for (w, h) in [(1, 1), (3, 40), (113, 61), (200, 150)] {
+            let px: Vec<u8> = (0..w * h * 4)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            for (r, sat, bright) in [(0, 1.3, 0.0), (1, 1.0, 0.0), (4, 1.4, 12.0), (7, 0.5, -40.0)] {
+                let (mut a, mut b) = (px.clone(), px.clone());
+                antigo(&mut a, w, h, r, sat, bright);
+                blur(&mut b, w, h, r, sat, bright);
+                assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1), "{w}x{h}, raio {r}");
+            }
+        }
+    }
+
+    /// Quanto processador gasta cada foto de um painel e do dock (processo inteiro, com o driver).
+    /// `cargo test --release custo_da_foto -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn custo_da_foto() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let cpu = || {
+            let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let _ = unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+            let ms = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+            ms(k) + ms(u)
+        };
+        let m = crate::screen::monitor_of(RECT { left: 10, top: 10, right: 20, bottom: 20 });
+        let panel = RECT { left: m.right - 420, top: m.top + 40, right: m.right - 20, bottom: m.top + 600 };
+        let dock = RECT { left: 560, top: m.bottom - 80, right: 1360, bottom: m.bottom - 8 };
+        for (name, r) in [("painel 400x560", panel), ("dock 800x72", dock)] {
+            for (kind, lens, first) in [("fundo mexendo", false, true), ("fundo parado", false, false), ("com lente, mexendo", true, true)] {
+                let mut seen = 0;
+                let mut shot = |first| {
+                    let want = Want { lens, glass: !lens, first, frost: false, fresh: false, tight: false, slow: false, seen };
+                    if let Some(Shot::New(c)) = capture_blur(r, want) {
+                        seen = c.seen;
+                    }
+                };
+                shot(true);
+                const N: u32 = 120;
+                let (c, at) = (cpu(), Instant::now());
+                let mut busy = Duration::ZERO;
+                for _ in 0..N {
+                    let one = Instant::now();
+                    shot(first);
+                    busy += one.elapsed();
+                    std::thread::sleep(Duration::from_millis(33).saturating_sub(one.elapsed()));
+                }
+                let (used, all) = (cpu() - c, at.elapsed().as_secs_f64() * 1000.0);
+                println!("{name}, {kind}: {:.2} ms de CPU por foto, {:.2} ms de espera; {:.1}% de um núcleo no ritmo de {:.0} fotos/s", used / N as f64, busy.as_secs_f64() * 1000.0 / N as f64, used / all * 100.0, N as f64 * 1000.0 / all);
             }
         }
         crate::screen::release();

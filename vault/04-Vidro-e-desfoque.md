@@ -52,6 +52,10 @@ ligado; solto apos 30 s sem uso, ao sair do modo `Live` e no modo jogo. Falhou (
 Sem a lente, o desfoque proprio agora tambem acompanha o que se move atras (`follow`, ate 30/s; parado, 5/s).
 Todas as fotos saem de uma thread fixa (`on_photo_thread`).
 
+A placa tambem reduz a foto (`GenerateMips`: 1/2 para a lente, 1/4 para o resto), e o processador le so a versao pequena;
+o desfoque multiplica pelo inverso em vez de dividir. CPU por foto de um painel 400x560: 3,3 -> 1,3 ms (com a lente,
+11,6 -> 4,8). Medir: `cargo test --release custo_da_foto -- --ignored --nocapture`.
+
 ## Foto ao vivo fora da thread do dock
 Ler a tela (`BitBlt`) espera o compositor: ~20 ms. Antes isso rodava na thread do dock a cada movimento do
 vidro (dock crescendo, dica andando, dock parando) e derrubava o hover rapido para 42-50 quadros/s. Agora
