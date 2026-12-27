@@ -327,6 +327,8 @@ struct Bar {
     /// última leitura do wallpaper.
     wall_since: Option<Instant>,
     wall_read: Option<Instant>,
+    /// Cor do app que acabou de ser lida: (app, cor).
+    tint_got: Option<(Option<String>, Option<[u8; 3]>)>,
     /// Releitura da cor já agendada (TIMER_TINT_EVENT).
     tint_queued: bool,
     cpu: Option<u8>,
@@ -431,6 +433,7 @@ impl Bar {
                 wall: Vec::new(),
                 wall_since: None,
                 wall_read: None,
+                tint_got: None,
                 tint_pending: None,
                 tint_queued: false,
                 clock: String::new(),
@@ -472,9 +475,13 @@ impl Bar {
             if let Some(c) = key.as_deref().and_then(crate::colordb::get) {
                 self.tint_pending = None;
                 Some(c)
+            } else if self.tint_got.as_ref().is_none_or(|(k, _)| *k != key) {
+                // Lê fora daqui; a resposta volta por `WM_TINT` e até lá fica a cor atual.
+                let bar = self.rect;
+                crate::tint::ask(self.hwnd, move || crate::tint::Got::App(key, crate::tint::read(bar)));
+                self.app_color
             } else {
-                stall::step("cor da barra: ler a tela");
-                let c = crate::tint::read(self.rect);
+                let c = self.tint_got.take().and_then(|(_, c)| c);
                 stall::step("cor da barra: gravar a cor");
                 match (key, c) {
                     (Some(k), Some(c)) => {
@@ -506,15 +513,8 @@ impl Bar {
                     if settling {
                         next = TINT_CONFIRM_MS;
                     }
-                    stall::step("cor da barra: ler o fundo da tela");
-                    if let Some(l) = crate::tint::wallpaper_luma(self.rect, LUMA_BUCKET)
-                        && l != self.wall
-                    {
-                        self.wall = l;
-                        if self.app_color.is_none() {
-                            self.redraw();
-                        }
-                    }
+                    let bar = self.rect;
+                    crate::tint::ask(self.hwnd, move || crate::tint::Got::Wall(crate::tint::wallpaper_luma(bar, LUMA_BUCKET)));
                 }
             } else {
                 self.wall_since = None;
@@ -532,6 +532,27 @@ impl Bar {
             stall::step("cor da barra: desenho");
             self.app_color = color;
             self.redraw();
+        }
+    }
+
+    /// Chegou uma leitura da tela pedida em [`Self::update_tint`].
+    fn tint_arrived(&mut self) {
+        for got in crate::tint::take(self.hwnd) {
+            match got {
+                crate::tint::Got::App(key, color) => {
+                    self.tint_got = Some((key, color));
+                    self.update_tint();
+                    // Trocou de app enquanto lia: esta cor não serve mais.
+                    self.tint_got = None;
+                }
+                crate::tint::Got::Wall(Some(l)) if l != self.wall => {
+                    self.wall = l;
+                    if self.app_color.is_none() {
+                        self.redraw();
+                    }
+                }
+                crate::tint::Got::Wall(_) => {}
+            }
         }
     }
 
@@ -2041,6 +2062,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     });
                 }
                 panel::notify(msg, wp.0);
+                LRESULT(0)
+            }
+            crate::tint::WM_TINT => {
+                with_bar(hwnd, |b| b.tint_arrived());
                 LRESULT(0)
             }
             crate::usage::WM_USAGE => {

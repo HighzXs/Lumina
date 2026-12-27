@@ -66,6 +66,15 @@ pub fn set_game_mode(on: bool) {
     set_flag("game_mode", on);
 }
 
+/// Aliviar o vidro enquanto um programa puxa a placa ou o processador (`load.rs`). Padrão: ligado.
+pub fn relief() -> bool {
+    flag("relief")
+}
+
+pub fn set_relief(on: bool) {
+    set_flag("relief", on);
+}
+
 /// Um corte do modo jogo (`game_solid`, `game_anim`, `game_bar`...). Padrão: ligado.
 pub fn game(cut: &str) -> bool {
     flag(&format!("game_{cut}"))

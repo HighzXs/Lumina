@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBAR
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, SM_CXSCREEN,
-    HWND_TOPMOST, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, ShowWindowAsync,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -200,7 +200,8 @@ pub fn ensure_hidden() {
     for h in tray_windows() {
         unsafe {
             if IsWindowVisible(h).as_bool() {
-                let _ = ShowWindow(h, SW_HIDE);
+                // Sem esperar o Explorer: com ele travado, a espera já segurou o dock por 1,6 s.
+                let _ = ShowWindowAsync(h, SW_HIDE);
             }
         }
     }

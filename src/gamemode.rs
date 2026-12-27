@@ -37,6 +37,7 @@ const LINGER: Duration = Duration::from_secs(4);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy)]
 struct Watch {
     /// PID avisado pelo WebDark e quando.
     signal: Option<(u32, Instant)>,
@@ -108,7 +109,7 @@ fn leased(signal: Option<(u32, Instant)>, now: Instant) -> Option<u32> {
 }
 
 /// Pastas onde jogos costumam ser instalados (minúsculas).
-fn game_path(path: &str) -> bool {
+pub fn game_path(path: &str) -> bool {
     const DIRS: [&str; 9] = [
         r"\steamapps\common\",
         r"\epic games\",
@@ -123,7 +124,7 @@ fn game_path(path: &str) -> bool {
     DIRS.iter().any(|d| path.contains(d)) && !path.contains("launcher.exe") && !path.contains("wallpaper_engine")
 }
 
-fn exe_of(pid: u32) -> String {
+pub fn exe_of(pid: u32) -> String {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut buf = [0u16; 512];
@@ -180,13 +181,15 @@ fn on_screen(w: &mut Watch, now: Instant) -> bool {
         && monitor_of(game) != monitor_of(fg)
 }
 
-/// Reavalia (a cada segundo e na troca de janela). `true` = ligou ou desligou agora; quem chama
+/// Reavalia (a cada segundo, na thread do `load.rs`). `true` = ligou ou desligou agora; o dock
 /// aplica os cortes com [`process_cuts`] e o resto.
 pub fn tick() -> bool {
     let now = Instant::now();
     let want = crate::config::game_mode() && {
-        let Ok(mut w) = WATCH.lock() else { return false };
-        if on_screen(&mut w, now) {
+        // Pergunta com a trava solta: com o PC no limite a resposta já levou 4,4 s, e o dock usa
+        // a mesma trava para anotar o aviso do WebDark.
+        let Ok(mut w) = WATCH.lock().map(|w| *w) else { return false };
+        let on = if on_screen(&mut w, now) {
             w.seen = Some(now);
             true
         } else {
@@ -195,7 +198,11 @@ pub fn tick() -> bool {
                 w.window = 0;
             }
             linger
+        };
+        if let Ok(mut kept) = WATCH.lock() {
+            (kept.window, kept.seen) = (w.window, w.seen);
         }
+        on
     };
     let changed = want != ACTIVE.swap(want, Ordering::AcqRel);
     if changed {

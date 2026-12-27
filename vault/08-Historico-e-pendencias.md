@@ -74,3 +74,13 @@ e Windows 10, subir a versao, e corrigir `.github/workflows/release.yml` (ainda 
 Primeiro jogo de verdade (12:28 a 12:31, Roblox, experiencia pesada de GPU): o modo jogo ligou e desligou sozinho, sem
 travada no registro e sem queda do Wallpaper Engine. O dono nao notou problema. Quadros por segundo do jogo nao foram
 medidos. Falta uma partida longa e outros jogos.
+
+## Travada com o Virtual DJ e vidro que engasga (2026-12-26)
+Virtual DJ aberto das 17:24 as 17:54. Das 17:35 as 17:44 tudo ficou lento ao mesmo tempo: ate ler a CPU levou 0,37 s, criar
+thread 1,5 s e o Explorer nao respondia; o dock ficou 4,4 s parado numa pergunta do modo jogo. Quem encheu o PC nao da para
+saber: o dock nao guardava CPU, placa nem RAM (agora guarda, em `consumo.log` e junto de cada travada).
+Feito: leitura da tela pela placa ([[04-Vidro-e-desfoque]]); modo jogo, lista de apps e cor da barra fora da thread do dock;
+esconder a barra do Windows sem esperar o Explorer (`ShowWindowAsync`); thread das janelas com prioridade acima do normal;
+alivio com programa pesado ([[07-Integracao-com-o-otimizador]]); desfoque proprio como padrao.
+**Aberto:** ao abrir painel, raramente (3 em ~40 no dia) o envio do 3o ou 4o quadro para 80 a 700 ms. Nao reproduzido em 207
+aberturas imitadas; foto da tela, brilho por DDC/CI e leitura da NVIDIA testados isolados e descartados.

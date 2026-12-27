@@ -13,19 +13,22 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 | `launches.txt` | contador de aberturas do lancador (pessoal; nao distribuir) |
 | `colors.db` | cache SQLite das cores dos apps |
 | `taskbar_state`, `minanimate_state`, `open_hidden` | estado para restaurar a barra do Windows / animacao nativa apos crash |
-| `lumina.log` / `.old.log` | diario curto + linhas `anim ...` |
+| `lumina.log` / `.old.log` | diario curto + linhas `anim ...`; travadas trazem CPU, placa e RAM do momento |
+| `consumo.log` / `.old.log` | a cada 5 min: CPU e RAM do dock, CPU/placa/RAM do PC (`load.rs`) |
+| `pesados.txt` | em quantas sessoes cada programa pesou (pessoal; nao distribuir) |
 
 ## Chaves de `settings.txt` conhecidas
 Dock: `icon_size`, `dock_radius`, `dock_opacity`, `dock_padding`, `icon_gap`, `dock_margin`, `magnify`, `magnify_scale`,
 `autohide`, `show_downloads`, `show_trash`, `stacks`, `window_previews`, `dock_all_monitors`, `taskbar_mode`.
 Vidro: `liquid_glass`, `own_blur`, `glass_blur`, `glass_sat`, `glass_bright`, `glass_tint`.
 
+Alivio com programa pesado (ausente = ligado): `relief`.
 Modo jogo (ausente = ligado): `game_mode`, `game_solid`, `game_anim`, `game_bar`, `game_winkey`, `game_wall`, `game_ram`.
 Quem muda o arquivo por fora manda `Lumina.Reload` para valer sem reiniciar.
 Animacao: `light_anim`. Barra: `topbar_enabled`, `bar_all_monitors`, `stats`, `tray_color`, `clock_24h`, `clock_seconds`, `clock_date`, `mod.<nome>=zona,ordem,on` (stats, tray, clock, claude, codex, keyboard, power, control, desktop).
 Papel de parede animado: `wallpaper`, `wallpaper_last`, `wallpaper_dynamic`, `wallpaper_battery_pause`.
 Geral: `autostart` (grava `HKCU\...\Run\Lumina`), `auto_update`, `pins_imported`, `win_key_launcher`.
-Booleanos: ausente = **ligado** (`flag()`), exceto os que usam `get(...)=="1"` (liquid_glass, own_blur, taskbar_mode...). Veja `config.rs`.
+Booleanos: ausente = **ligado** (`flag()`), exceto os que usam `get(...)=="1"` (liquid_glass, taskbar_mode...). Veja `config.rs`.
 
 ## Pacote do amigo (instalador)
 `dist/Lumina/`: `lumina.exe`, `Instalar.bat`, `Desinstalar.bat`, `LEIA-ME.txt`, `config/` (animation, anim_custom, settings

@@ -69,12 +69,13 @@ pub enum Mode {
     Solid,
 }
 
-/// Qual modo vale agora. Sem a transparência do Windows (ou no modo leve) o vidro é o parado:
-/// a foto ao vivo pesa e tira o dock das transmissões, então só com o usuário pedindo.
+/// Qual modo vale agora. O padrão é o desfoque próprio (não depende da transparência do Windows);
+/// desligado, vale o do Windows ou, sem a transparência (ou no modo leve), o vidro parado.
 pub fn mode() -> Mode {
     choose(
         crate::gamemode::cuts().solid,
-        crate::config::own_blur() == Some(true),
+        // Sem escolha do usuário: ligado, menos no modo leve (que é o vidro parado).
+        crate::config::own_blur().unwrap_or(!crate::config::light_anim()),
         !windows_transparency() || crate::config::light_anim(),
     )
 }
@@ -141,8 +142,31 @@ const PACE: Duration = Duration::from_millis(16);
 /// Nos painéis o miolo é fosco e o desenho é maior: metade dos quadros basta.
 const PACE_PANEL: Duration = Duration::from_millis(33);
 const PACE_CALM: Duration = Duration::from_millis(200);
+/// Aliviando (`load.rs`) ou com a animação de uma janela na tela: o vidro cede a vez.
+const PACE_TIGHT: Duration = Duration::from_millis(100);
 /// Fotos iguais seguidas para passar ao ritmo parado.
 const CALM_AFTER: u32 = 6;
+
+/// Todas as fotos saem de uma thread fixa: são muitas por segundo, e criar uma thread às vezes demora
+/// segundos (ver `bg.rs`), com o vidro parado na imagem velha até lá.
+fn on_photo_thread(job: Box<dyn FnOnce() + Send>) {
+    use std::sync::mpsc::{Sender, channel};
+    static TX: std::sync::OnceLock<Sender<Box<dyn FnOnce() + Send>>> = std::sync::OnceLock::new();
+    let _ = TX
+        .get_or_init(|| {
+            let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
+            crate::bg::spawn(move || rx.into_iter().for_each(|job| job()));
+            tx
+        })
+        .send(job);
+}
+
+/// Espera até a próxima foto. `calm` = nada se move atrás; `half` = metade dos quadros basta (painel,
+/// ou vidro sem lente, que é todo borrado); `yielding` = ceder a vez.
+fn pace(calm: bool, half: bool, yielding: bool) -> Duration {
+    let usual = if calm { PACE_CALM } else if half { PACE_PANEL } else { PACE };
+    if yielding { usual.max(PACE_TIGHT) } else { usual }
+}
 
 /// Timer no vidro enquanto a foto ao vivo está sendo feita (vê se ficou pronta).
 const LIVE_TIMER: usize = 0x4C56;
@@ -317,14 +341,14 @@ impl Inner {
         if !self.watch.get() || mode() != Mode::Live {
             return false;
         }
-        if !crate::config::liquid_glass() {
-            // Acabou de ser desligado: uma última foto, para o vidro comum.
+        let lens = crate::config::liquid_glass();
+        if !lens {
+            // Acabou de ser desligado: uma foto já, para o vidro comum.
             self.frost.take();
             if self.lens.take().is_some() {
                 self.refresh_live(true);
                 return true;
             }
-            return false;
         }
         if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }.as_bool() {
             return false;
@@ -333,11 +357,7 @@ impl Inner {
             Some(at) if Instant::now() >= at => self.refresh_live(true),
             Some(_) => {}
             None => {
-                let pace = match (self.calm.get() >= CALM_AFTER, self.frosted.get()) {
-                    (true, _) => PACE_CALM,
-                    (false, true) => PACE_PANEL,
-                    (false, false) => PACE,
-                };
+                let pace = pace(self.calm.get() >= CALM_AFTER, self.frosted.get() || !lens, crate::load::tight() || crate::minimize::busy());
                 self.due.set(Some(Instant::now() + pace));
                 unsafe {
                     windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, pace.as_millis() as u32, Some(live_tick));
@@ -476,7 +496,8 @@ impl Inner {
     /// thread do dock isso travava um quadro inteiro a cada movimento do vidro.
     fn refresh_live(&self, force: bool) {
         let mut st = self.own.borrow_mut();
-        if !force && st.last.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) {
+        let gap = if crate::load::tight() { PACE_TIGHT } else { Duration::from_millis(80) };
+        if !force && st.last.is_some_and(|t| t.elapsed() < gap) {
             return;
         }
         if self.busy.get() {
@@ -490,7 +511,7 @@ impl Inner {
         st.last = Some(Instant::now());
         st.rect = Some((r.left, r.top, r.right, r.bottom));
         drop(st);
-        exclude_own_windows();
+        let fresh = exclude_own_windows();
         self.busy.set(true);
         self.due.set(None);
         let job = self.job.clone();
@@ -499,15 +520,19 @@ impl Inner {
             lens,
             // Com a lente por cima, o vidro da Composition fica coberto: basta a primeira foto.
             glass: !lens || self.own.borrow().shown != Some(Mode::Live),
+            first: self.own.borrow().shown != Some(Mode::Live),
             frost: lens && self.frosted.get(),
+            fresh,
+            tight: crate::load::tight(),
+            slow: false,
             seen: self.seen.get(),
         };
-        crate::bg::spawn(move || {
+        on_photo_thread(Box::new(move || {
             let shot = capture_blur(r, want);
             if let Ok(mut j) = job.lock() {
                 *j = Some(shot);
             }
-        });
+        }));
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, 4, Some(live_tick));
         }
@@ -712,8 +737,8 @@ fn d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows:
 
 /// Marca todas as janelas deste processo como fora das capturas de tela: assim a foto do fundo
 /// não pega o próprio dock (o vidro desfocaria a si mesmo). Efeito colateral: prints e gravações
-/// também não mostram o dock enquanto o desfoque próprio estiver em uso.
-fn exclude_own_windows() {
+/// também não mostram o dock enquanto o desfoque próprio estiver em uso. `true` = marcou alguma agora.
+fn exclude_own_windows() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
     };
@@ -729,13 +754,16 @@ fn exclude_own_windows() {
         }
         BOOL(1)
     }
+    let before = EXCLUDED.with_borrow(Vec::len);
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(0));
     }
+    EXCLUDED.with_borrow(Vec::len) != before
 }
 
 /// Volta a mostrar o dock nas capturas de tela (saiu do desfoque próprio).
 fn release_windows() {
+    crate::screen::release();
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY};
     for key in EXCLUDED.with_borrow_mut(std::mem::take) {
         unsafe {
@@ -772,8 +800,16 @@ struct Want {
     lens: bool,
     /// O desfoque comum, para a Composition.
     glass: bool,
+    /// Nenhuma foto na tela ainda: não vale responder [`Shot::Same`].
+    first: bool,
     /// O desfoque comum, para o miolo da lente de um painel.
     frost: bool,
+    /// Uma janela acabou de ser marcada como fora das capturas: o quadro pronto ainda pode tê-la.
+    fresh: bool,
+    /// Aliviando: imagem da lente em 1/4 do tamanho, e não em metade.
+    tight: bool,
+    /// Só pelo `BitBlt` (para comparar nos testes).
+    slow: bool,
     /// Resumo da foto anterior.
     seen: u64,
 }
@@ -827,6 +863,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
     if r.right - r.left < DOWN || r.bottom - r.top < DOWN {
         return None;
     }
+    let monitor = crate::screen::monitor_of(r);
     let (vx, vy, vw, vh) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -841,31 +878,55 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         (true, false) => LENS_PAD,
         _ => (PAD, PAD),
     };
-    let sx0 = snap((r.left - pad_x).max(vx), vx);
-    let sy0 = snap((r.top - pad_y).max(vy), vy);
-    let sx1 = (r.right + pad_x).min(vx + vw);
-    let sy1 = (r.bottom + pad_y).min(vy + vh);
-    let (sw, sh) = (sx1 - sx0, sy1 - sy0);
-    if sw < DOWN || sh < DOWN {
-        return None;
-    }
+    let within = |b: RECT| RECT {
+        left: snap((r.left - pad_x).max(b.left), b.left),
+        top: snap((r.top - pad_y).max(b.top), b.top),
+        right: (r.right + pad_x).min(b.right),
+        bottom: (r.bottom + pad_y).min(b.bottom),
+    };
+    let sized = |a: RECT| a.right - a.left >= DOWN && a.bottom - a.top >= DOWN;
     // Lida em tamanho cheio e reduzida pela média de cada bloco: o StretchBlt antigo pegava um
     // pixel de cada 16, e texto ou bordas atrás do dock piscavam.
     let (strength, sat, bright) = (crate::config::glass_blur(), crate::config::glass_sat() / 100.0, crate::config::glass_bright() * 2.55);
-    let read = |full: &[u8]| {
+    let read = |full: &[u8], a: RECT| {
+        let (sx0, sy0, sw, sh) = (a.left, a.top, a.right - a.left, a.bottom - a.top);
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
-        (sx0, sy0, sw, sh, lens, strength as i32, (sat * 100.0) as i32, bright as i32).hash(&mut hash);
+        (sx0, sy0, sw, sh, lens, want.tight, strength as i32, (sat * 100.0) as i32, bright as i32).hash(&mut hash);
         full.hash(&mut hash);
         let now = hash.finish();
-        // Só o acompanhamento da lente repete fotos do mesmo lugar.
-        if lens && !want.glass && now == want.seen {
+        // Só o acompanhamento repete fotos do mesmo lugar.
+        if !want.first && now == want.seen {
             return Err(Shot::Same);
         }
-        let clear = lens.then(|| std::sync::Arc::new(lens_image(full, sw, sh, sx0, sy0, strength, sat, bright)));
+        let clear = lens.then(|| {
+            std::sync::Arc::new(if want.tight {
+                let (px, w, h) = shrink(full, sw, sh);
+                let mut back = Backdrop { px, w, h, x: sx0, y: sy0, down: DOWN };
+                soften(&mut back, strength, sat, bright);
+                back
+            } else {
+                lens_image(full, sw, sh, sx0, sy0, strength, sat, bright)
+            })
+        });
         Ok((now, clear, (want.glass || want.frost).then(|| shrink(full, sw, sh)).unwrap_or_default()))
     };
-    let got = unsafe {
+    // Pela placa de vídeo (`screen.rs`); sem ela, o `BitBlt`, que para o compositor.
+    let fast = Some(within(monitor)).filter(|a| sized(*a) && !want.slow).and_then(|a| {
+        if want.fresh {
+            (0..2).for_each(|_| drop(unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }));
+        }
+        Some((crate::screen::read(monitor, a)?, a))
+    });
+    let area = match &fast {
+        Some((_, a)) => *a,
+        None => within(RECT { left: vx, top: vy, right: vx + vw, bottom: vy + vh }),
+    };
+    if !sized(area) {
+        return None;
+    }
+    let (sx0, sy0, sw, sh) = (area.left, area.top, area.right - area.left, area.bottom - area.top);
+    let got = if let Some((px, a)) = fast { read(&px, a) } else { unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let info = BITMAPINFO {
@@ -885,7 +946,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
             Ok(dib) if !bits.is_null() => {
                 let old = SelectObject(mem, dib.into());
                 let done = BitBlt(mem, 0, 0, sw, sh, Some(screen), sx0, sy0, SRCCOPY).is_ok();
-                let small = done.then(|| read(std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize)));
+                let small = done.then(|| read(std::slice::from_raw_parts(bits as *const u8, (sw * sh * 4) as usize), area));
                 SelectObject(mem, old);
                 let _ = DeleteObject(dib.into());
                 small
@@ -895,7 +956,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
         small?
-    };
+    } };
     let (seen, clear, (mut small, bw, bh)) = match got {
         Ok(new) => new,
         Err(same) => return Some(same),
@@ -1048,6 +1109,54 @@ mod tests {
         assert_eq!(choose(false, true, true), Mode::Live);
         assert_eq!(choose(false, false, true), Mode::Still);
         assert_eq!(choose(false, false, false), Mode::Dwm);
+    }
+
+    #[test]
+    fn vidro_cede_a_vez_no_aperto() {
+        assert_eq!(pace(false, false, false), PACE);
+        assert_eq!(pace(false, true, false), PACE_PANEL);
+        assert_eq!(pace(false, false, true), PACE_TIGHT);
+        assert_eq!(pace(true, false, true), PACE_CALM);
+    }
+
+    /// A foto pela placa contra a do `BitBlt`, na área do dock: mesma imagem e quanto tempo cada uma.
+    /// `cargo test --release foto_pela_placa -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn foto_pela_placa_igual_a_antiga() {
+        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let m = crate::screen::monitor_of(RECT { left: 10, top: 10, right: 20, bottom: 20 });
+        let mid = (m.left + m.right) / 2;
+        let r = RECT { left: mid - 400, top: m.bottom - 80, right: mid + 400, bottom: m.bottom - 8 };
+        for (name, lens) in [("com lente", true), ("só desfoque", false)] {
+            for tight in [false, true] {
+                let shot = |slow| {
+                    let at = Instant::now();
+                    let want = Want { lens, glass: !lens, first: true, frost: false, fresh: false, tight, slow, seen: 0 };
+                    let Some(Shot::New(c)) = capture_blur(r, want) else { panic!("sem foto") };
+                    (c, at.elapsed().as_secs_f64() * 1000.0)
+                };
+                shot(false);
+                let (mut fast, mut slow, mut far) = (Vec::new(), Vec::new(), Vec::new());
+                for _ in 0..25 {
+                    let ((a, ta), (b, tb)) = (shot(false), shot(true));
+                    let px = |c: &Capture| c.clear.as_ref().map_or_else(|| c.px.clone(), |l| l.px.clone());
+                    let (a, b) = (px(&a), px(&b));
+                    assert_eq!(a.len(), b.len());
+                    far.push(a.iter().zip(&b).filter(|(x, y)| x.abs_diff(**y) > 2).count() * 1000 / a.len());
+                    fast.push(ta);
+                    slow.push(tb);
+                }
+                for v in [&mut fast, &mut slow] {
+                    v.sort_by(f64::total_cmp);
+                }
+                far.sort_unstable();
+                println!("{name}, aliviando {tight}: placa {:.1} ms (pior {:.1}), BitBlt {:.1} ms (pior {:.1}); diferentes: {} por mil (mediana)", fast[12], fast[24], slow[12], slow[24], far[12]);
+                assert!(far[0] <= 5, "as imagens não batem");
+            }
+        }
+        crate::screen::release();
     }
 
     #[test]

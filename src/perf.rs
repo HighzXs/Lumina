@@ -220,7 +220,7 @@ fn collect(sample: Arc<Mutex<Sample>>, stop: Arc<AtomicBool>, hwnd: isize) {
     }
 }
 
-fn memory() -> Option<(u64, u64)> {
+pub fn memory() -> Option<(u64, u64)> {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut m) }.ok()?;
     Some((m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys))
@@ -256,7 +256,7 @@ impl Gpu {
 }
 
 /// Contadores de GPU do Windows (os mesmos do Gerenciador de Tarefas).
-struct Pdh {
+pub struct Pdh {
     query: PDH_HQUERY,
     engine: PDH_HCOUNTER,
     memory: PDH_HCOUNTER,
@@ -276,6 +276,33 @@ impl Pdh {
             PdhCollectQueryData(query);
             Some(Self { query, engine, memory })
         }
+    }
+
+    /// Só o uso dos motores (para [`Self::by_process`]).
+    pub fn engines() -> Option<Self> {
+        let mut query = PDH_HQUERY::default();
+        unsafe {
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+                return None;
+            }
+            let mut engine = PDH_HCOUNTER::default();
+            PdhAddEnglishCounterW(query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut engine);
+            PdhCollectQueryData(query);
+            Some(Self { query, engine, memory: PDH_HCOUNTER::default() })
+        }
+    }
+
+    /// % de uso da placa por processo: o motor em que ele mais pesa.
+    pub fn by_process(&self) -> Vec<(u32, f64)> {
+        unsafe { PdhCollectQueryData(self.query) };
+        let mut out: std::collections::HashMap<u32, f64> = Default::default();
+        for (name, v) in Self::values(self.engine) {
+            // "pid_123_luid_…"
+            let Some(pid) = name.strip_prefix("pid_").and_then(|n| n.split('_').next()).and_then(|n| n.parse().ok()) else { continue };
+            let top = out.entry(pid).or_default();
+            *top = top.max(v);
+        }
+        out.into_iter().collect()
     }
 
     /// Valores de todas as instâncias de um contador (nomes em minúsculas).

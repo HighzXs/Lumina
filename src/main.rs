@@ -25,6 +25,7 @@ mod media;
 mod animprof;
 mod minimize;
 mod lens;
+mod load;
 mod music;
 mod stall;
 mod panel;
@@ -32,6 +33,7 @@ mod perf;
 mod power;
 mod preview;
 mod render;
+mod screen;
 mod settings;
 mod stacks;
 mod status;
@@ -90,7 +92,6 @@ const TIMER_EDGE: usize = 3;
 const TIMER_GLASS: usize = 4;
 const TIMER_MONITORS: usize = 5;
 /// Procura jogo na tela (modo jogo).
-const TIMER_GAME: usize = 6;
 /// Quanto tempo o dock continua visível depois que o motivo para ficar visível acabou.
 const HIDE_DELAY: Duration = Duration::from_millis(500);
 /// Tempo de subida e descida do dock ao aparecer/sumir (segundos).
@@ -431,7 +432,21 @@ impl Dock {
         let sweep = self.ticks % 5 == 0;
         let apps = std::mem::replace(&mut self.apps_dirty, false) || sweep;
         let trash = std::mem::replace(&mut self.trash_dirty, false) || sweep;
-        self.refresh_some(apps, trash)
+        // A lista de janelas vem de outra thread (`apps::WM_APPS`).
+        if apps {
+            apps::ask_scan();
+        }
+        self.refresh_some(false, trash)
+    }
+
+    /// Chegou a lista de janelas pedida por [`Self::refresh_tick`].
+    fn windows_found(&mut self, found: &apps::Scan) {
+        if self.drag.busy() {
+            // Durante o arrasto a lista é do arrasto: pede de novo depois.
+            self.apps_dirty = true;
+        } else if apps::merge(&mut self.apps, found, self.icon_size) {
+            self.redraw();
+        }
     }
 
     fn refresh_some(&mut self, apps: bool, trash: bool) -> bool {
@@ -1343,9 +1358,6 @@ unsafe fn create_dock(monitor: HMONITOR, bounds: RECT, primary: bool) -> Option<
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetTimer(Some(hwnd), TIMER_REFRESH, refresh_ms(), None);
         let _ = SetTimer(Some(hwnd), TIMER_EDGE, edge_ms(), None);
-        if primary {
-            let _ = SetTimer(Some(hwnd), TIMER_GAME, 1000, None);
-        }
         Some(dock)
     }
 }
@@ -1359,7 +1371,6 @@ fn dispose_dock(mut dock: Dock) {
         let _ = KillTimer(Some(dock.hwnd), TIMER_REFRESH);
         let _ = KillTimer(Some(dock.hwnd), TIMER_GLASS);
         let _ = KillTimer(Some(dock.hwnd), TIMER_MONITORS);
-        let _ = KillTimer(Some(dock.hwnd), TIMER_GAME);
         let _ = DestroyWindow(dock.hwnd);
         let _ = DestroyWindow(dock.glass);
     }
@@ -1839,13 +1850,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     rebuild_docks();
                     return LRESULT(0);
                 }
-                if wp.0 == TIMER_GAME {
-                    stall::step("modo jogo");
-                    if gamemode::tick() {
-                        apply_game();
-                    }
-                    return LRESULT(0);
-                }
                 // Animação de janela na tela: o vidro espera (o `DwmFlush` dele trava um quadro) e
                 // a lista de apps fica para o próximo segundo.
                 if minimize::busy() && (wp.0 == TIMER_GLASS || wp.0 == TIMER_REFRESH) {
@@ -1962,17 +1966,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ if msg == gamemode::MSG_GAME.load(Ordering::Acquire) => {
                 gamemode::signal(wp);
-                if gamemode::tick() {
-                    apply_game();
-                }
+                load::nudge();
                 LRESULT(0)
             }
             _ if msg == gamemode::MSG_QUERY.load(Ordering::Acquire) => LRESULT(gamemode::status()),
             _ if msg == gamemode::MSG_RELOAD.load(Ordering::Acquire) => {
                 config::reload();
                 animcfg::reload();
-                gamemode::tick();
+                load::nudge();
                 apply_game();
+                LRESULT(0)
+            }
+            load::WM_STATE => {
+                if wp.0 == 1 {
+                    apply_game();
+                } else {
+                    // Aliviar ligou ou desligou: foto nova na outra resolução.
+                    with_docks(|d| {
+                        if let Some(fx) = &d.glass_fx {
+                            fx.refresh();
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+            apps::WM_APPS => {
+                if let Some(found) = apps::take_scan() {
+                    with_docks(|d| d.windows_found(&found));
+                }
                 LRESULT(0)
             }
             apps::WM_ICONS => {
@@ -2208,6 +2229,13 @@ fn main() -> windows::core::Result<()> {
         // O que encosta no dock (auto-esconder) e a lista de apps só mudam com estes eventos.
         watch_windows(true);
         stall::start();
+        load::start();
+        // A thread das janelas quase sempre só espera; na hora de responder, passa à frente de quem
+        // está ocupando o processador.
+        {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
 
         // Parado: espera mensagens. Animando: um quadro por atualização da tela (DwmFlush
         // espera o próximo quadro do compositor), na taxa do monitor (60, 120, 144 Hz...).

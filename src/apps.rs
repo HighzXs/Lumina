@@ -566,16 +566,69 @@ unsafe fn hbitmap_to_pixmap(hbmp: HBITMAP) -> Option<Pixmap> {
 /// Atualiza as janelas de cada app e a lista de apps abertos não fixados.
 /// Retorna true se algo mudou.
 pub fn refresh(apps: &mut Vec<App>, icon_size: i32) -> bool {
+    merge(apps, &scan(), icon_size)
+}
+
+/// Janelas de app abertas agora: (chave, fonte, janela), da mais à frente para a de trás.
+pub type Scan = Vec<(String, String, isize)>;
+
+fn scan() -> Scan {
     let mut hwnds: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut hwnds as *mut _ as isize));
     }
-
     let mut procs: HashMap<u32, String> = HashMap::new();
+    hwnds.into_iter().filter_map(|h| window_app(h, &mut procs).map(|(k, s)| (k, s, h.0 as isize))).collect()
+}
+
+/// Lista de janelas nova pronta em [`take_scan`] (postada para a janela do dock).
+pub const WM_APPS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 93;
+static SCAN_TX: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+static SCAN_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCAN_DONE: std::sync::Mutex<Option<Scan>> = std::sync::Mutex::new(None);
+
+/// Pede a lista de janelas a uma thread fixa: perguntar a cada programa de quem é a janela já segurou
+/// o dock por 1,3 s com o PC cheio.
+pub fn ask_scan() {
+    use std::sync::atomic::Ordering;
+    let tx = SCAN_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        crate::bg::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            while rx.recv().is_ok() {
+                // Solta antes de olhar: o que mudar daqui em diante pede outra.
+                SCAN_ASKED.store(false, Ordering::Release);
+                let found = scan();
+                if let Ok(mut d) = SCAN_DONE.lock() {
+                    *d = Some(found);
+                }
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+                    if let Ok(dock) = FindWindowW(windows::core::w!("Lumina"), None) {
+                        let _ = PostMessageW(Some(dock), WM_APPS, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+        tx
+    });
+    if !SCAN_ASKED.swap(true, Ordering::AcqRel) {
+        let _ = tx.send(());
+    }
+}
+
+pub fn take_scan() -> Option<Scan> {
+    SCAN_DONE.lock().ok()?.take()
+}
+
+/// Põe na lista do dock o que [`scan`] achou. `true` = mudou.
+pub fn merge(apps: &mut Vec<App>, found: &Scan, icon_size: i32) -> bool {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, (String, Vec<HWND>)> = HashMap::new();
-    for hwnd in hwnds {
-        let Some((key, source)) = window_app(hwnd, &mut procs) else { continue };
+    for (key, source, hwnd) in found.iter().cloned() {
+        let hwnd = HWND(hwnd as *mut std::ffi::c_void);
         groups
             .entry(key.clone())
             .or_insert_with(|| {
@@ -726,6 +779,10 @@ fn host_path(pid: u32) -> String {
 }
 
 /// pid -> pid do pai, de todos os processos.
+pub(crate) fn process_ids() -> Vec<u32> {
+    parent_pids().into_keys().collect()
+}
+
 fn parent_pids() -> HashMap<u32, u32> {
     let mut map = HashMap::new();
     unsafe {

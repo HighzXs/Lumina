@@ -1319,7 +1319,7 @@ impl Morph {
             dirty: std::cell::Cell::new([0, 0, 1, 1]),
             layer: anim_layer(),
             own: false,
-            light: crate::config::light_anim(),
+            light: crate::config::light_anim() || crate::load::tight(),
             skip: false,
             frames: 0,
             draw_ms: 0.0,

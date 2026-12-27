@@ -93,6 +93,7 @@ enum Opt {
     AnimSpring,
     AnimLight,
     GameMode,
+    Relief,
     Clock24,
     ClockSeconds,
     ClockDate,
@@ -403,6 +404,7 @@ fn toggle(o: Opt) {
             crate::topbar::settings_changed();
         }
         Opt::GameMode => config::set_game_mode(!config::game_mode()),
+        Opt::Relief => config::set_relief(!config::relief()),
         Opt::Downloads => {
             config::set_show_downloads(!config::show_downloads());
             crate::apply_settings(false);
@@ -412,7 +414,7 @@ fn toggle(o: Opt) {
             crate::apply_settings(false);
         }
         Opt::OwnBlur => {
-            config::set_own_blur(config::own_blur() != Some(true));
+            config::set_own_blur(!config::own_blur().unwrap_or(!config::light_anim()));
             crate::apply_settings(false);
             crate::topbar::settings_changed();
         }
@@ -615,8 +617,8 @@ fn blocks(page: usize) -> Vec<Block> {
                 Block::Card(vec![Row::ToggleSub(
                     Opt::OwnBlur,
                     "Desfoque próprio (beta)",
-                    "Desfoca ao vivo o que está atrás. Pesa mais e o dock some de prints e transmissões",
-                    config::own_blur() == Some(true),
+                    "Desfoca ao vivo o que está atrás. O dock não aparece em prints e transmissões",
+                    config::own_blur().unwrap_or(!config::light_anim()),
                 )]),
                 Block::Label("Personalizar o vidro"),
                 Block::Card(vec![
@@ -718,12 +720,20 @@ fn blocks(page: usize) -> Vec<Block> {
                 Row::Toggle(Opt::AutoUpdate, "Procurar atualizações automaticamente", config::auto_update()),
                 Row::Button("Fixados da barra de tarefas do Windows", "Importar", Act::ImportPins),
             ]),
-            Block::Card(vec![Row::ToggleSub(
-                Opt::GameMode,
-                "Modo jogo",
-                "Com um jogo na tela, o dock solta ganchos, leituras de tela e desfoque e devolve memória",
-                config::game_mode(),
-            )]),
+            Block::Card(vec![
+                Row::ToggleSub(
+                    Opt::GameMode,
+                    "Modo jogo",
+                    "Com um jogo na tela, o dock solta ganchos, leituras de tela e desfoque e devolve memória",
+                    config::game_mode(),
+                ),
+                Row::ToggleSub(
+                    Opt::Relief,
+                    "Aliviar com programa pesado",
+                    "Baixa a resolução do vidro enquanto um programa puxa a placa de vídeo ou o processador",
+                    config::relief(),
+                ),
+            ]),
             Block::Label("Sobre"),
             Block::Card(vec![
                 Row::Info("Lumina", format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION"))),

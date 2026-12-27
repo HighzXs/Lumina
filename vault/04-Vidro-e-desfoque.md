@@ -32,14 +32,25 @@ Refaz quando o plano de fundo muda (`SPI_SETDESKWALLPAPER`), ou a cada 60 s se q
 (Wallpaper Engine: `PrintWindow` do Progman). Falha fica em cache 30 s (nao tenta a cada quadro).
 **Nao le a tela**, entao nao mostra janelas atras: so o plano de fundo.
 
-## Desfoque ao vivo (`Live`, so opcional)
-Configuracoes -> Aparencia -> "Desfoque proprio" (`own_blur=1`). `exclude_own_windows()` usa
+## Desfoque ao vivo (`Live`, o padrao desde 2026-12-26)
+Configuracoes -> Aparencia -> "Desfoque proprio" (`own_blur`; ausente = ligado, menos no modo leve). Pedido do dono,
+depois de a leitura da tela ficar leve (`screen.rs`). `exclude_own_windows()` usa
 `WDA_EXCLUDEFROMCAPTURE`, por isso **o dock some de prints, Meet e OBS**. Ate a 0.6.0 isto ligava sozinho com a
 transparencia desligada (era a causa do dock sumir na transmissao). `capture_blur`: `BitBlt` em tamanho cheio
 da janela com folga, reduzida pela **media** de cada bloco 4x4 (`glass::shrink`) e desfocada. A area lida fica
 presa a grade de 4 px da tela (`snap`) e o pincel e posto como no vidro parado (`Scale` 4 + `Offset`): o que nao
 se mexe atras do dock sai igual em toda foto. Antes era `StretchBlt` `COLORONCOLOR` (1 pixel de cada 16, grade
 andando com a janela): o fundo tremia na animacao e texto atras piscava.
+
+## Leitura da tela pela placa (`screen.rs`, 2026-12-26)
+Medido fora do dock: com o `BitBlt` no ritmo da lente a area de trabalho inteira perdia quadros (60 -> 40 a 59/s,
+conforme o que se move; ~17 ms por foto). O registro do dock nao mostrava isso, porque ele conta os proprios
+quadros pelo vblank. O Desktop Duplication entrega o ultimo quadro pronto (1 a 5 ms) sem parar o compositor, e as
+janelas com `WDA_EXCLUDEFROMCAPTURE` tambem nao aparecem nele. Um leitor por monitor, na placa em que ele esta
+ligado; solto apos 30 s sem uso, ao sair do modo `Live` e no modo jogo. Falhou (monitor girado, placa sem suporte):
+`BitBlt`, e nova tentativa em 30 s. Janela recem-marcada espera dois quadros antes da leitura (`Want::fresh`).
+Sem a lente, o desfoque proprio agora tambem acompanha o que se move atras (`follow`, ate 30/s; parado, 5/s).
+Todas as fotos saem de uma thread fixa (`on_photo_thread`).
 
 ## Foto ao vivo fora da thread do dock
 Ler a tela (`BitBlt`) espera o compositor: ~20 ms. Antes isso rodava na thread do dock a cada movimento do

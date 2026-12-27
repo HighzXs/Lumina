@@ -91,9 +91,10 @@ pub fn start() {
             if held >= STUCK_MS && BUSY_SINCE.load(Ordering::Acquire) == since && !REPORTED.swap(true, Ordering::AcqRel) {
                 let step = STEPS.lock().map(|s| s.now).unwrap_or("");
                 crate::log::line(&format!(
-                    "TRAVOU: o dock está há {held} ms sem responder (mensagem {:#x}, etapa: {})",
+                    "TRAVOU: o dock está há {held} ms sem responder (mensagem {:#x}, etapa: {}) | {}",
                     MSG.load(Ordering::Acquire),
-                    if step.is_empty() { "?" } else { step }
+                    if step.is_empty() { "?" } else { step },
+                    crate::load::snapshot()
                 ));
             }
         }
@@ -148,9 +149,9 @@ pub fn end(at: u64, msg: u32, wparam: usize, hwnd: Option<HWND>) {
         .unwrap_or(("", 0));
     let worst = if worst.0.is_empty() { String::new() } else { format!("; mais demorado: {} ({} ms)", worst.0, worst.1) };
     if stuck {
-        crate::log::line(&format!("TRAVOU e voltou: {what} levou {took} ms{worst}"));
+        crate::log::line(&format!("TRAVOU e voltou: {what} levou {took} ms{worst} | {}", crate::load::snapshot()));
     } else {
-        crate::log::line(&format!("lento: {what} levou {took} ms{worst}"));
+        crate::log::line(&format!("lento: {what} levou {took} ms{worst} | {}", crate::load::snapshot()));
     }
 }
 

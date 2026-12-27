@@ -208,7 +208,9 @@ Aurora	極光
 Seda	絲綢
 Um desenho novo a cada 4 horas. Para quando uma janela cobre a tela.	每 4 小時換一個新圖案。視窗覆蓋螢幕時暫停。
 Admin	系統管理員
-Desfoca ao vivo o que está atrás. Pesa mais e o dock some de prints e transmissões	即時模糊後方內容。較耗資源，且 Dock 不會出現在截圖與直播中
+Desfoca ao vivo o que está atrás. O dock não aparece em prints e transmissões	即時模糊後方內容。Dock 不會出現在截圖與直播中
 Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos	靜態玻璃、無動態模糊，最高每秒 60 格：耗用大幅降低
 Modo jogo	遊戲模式
+Aliviar com programa pesado	遇到高負載程式時減輕負擔
+Baixa a resolução do vidro enquanto um programa puxa a placa de vídeo ou o processador	當程式大量使用 GPU 或 CPU 時，降低玻璃效果的解析度
 Com um jogo na tela, o dock solta ganchos, leituras de tela e desfoque e devolve memória	遊戲畫面開啟時，Dock 會停用掛鉤、螢幕讀取與模糊效果，並釋放記憶體

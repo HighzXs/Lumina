@@ -139,6 +139,39 @@ pub fn wallpaper_luma(bar: RECT, bucket: usize) -> Option<Vec<f32>> {
     })
 }
 
+/// Resposta de uma leitura pedida com [`ask`].
+pub enum Got {
+    /// Cor do app (a chave de quando foi pedida).
+    App(Option<String>, Option<[u8; 3]>),
+    Wall(Option<Vec<f32>>),
+}
+
+/// Postada para a barra que pediu: há resposta em [`take`].
+pub const WM_TINT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 92;
+static DONE: std::sync::Mutex<Vec<(isize, Got)>> = std::sync::Mutex::new(Vec::new());
+
+/// Lê a tela numa thread à parte: na da barra, a leitura já segurou o dock por 0,6 s com o PC cheio.
+pub fn ask(bar: HWND, read: impl FnOnce() -> Got + Send + 'static) {
+    let to = bar.0 as isize;
+    crate::bg::spawn(move || {
+        let got = read();
+        if let Ok(mut d) = DONE.lock() {
+            d.push((to, got));
+        }
+        unsafe {
+            use windows::Win32::Foundation::WPARAM;
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(to as *mut c_void)), WM_TINT, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+pub fn take(bar: HWND) -> Vec<Got> {
+    let Ok(mut d) = DONE.lock() else { return Vec::new() };
+    let (mine, rest) = std::mem::take(&mut *d).into_iter().partition(|(h, _)| *h == bar.0 as isize);
+    *d = rest;
+    Vec::into_iter(mine).map(|(_, g)| g).collect()
+}
+
 /// Copia `rows` linhas da tela, começando `gap` px abaixo da barra, e passa os pixels
 /// (BGRA, de cima para baixo) para `f`.
 fn capture<R>(bar: RECT, gap: i32, rows: i32, f: impl FnOnce(&[u8]) -> Option<R>) -> Option<R> {
