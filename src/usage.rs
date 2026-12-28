@@ -459,7 +459,13 @@ fn codex_from_logs(dir: &Path, now: i64) -> Option<(Option<String>, Vec<Limit>)>
     collect_logs(&dir.join("sessions"), SystemTime::now() - Duration::from_secs(WEEK_SECS as u64 + 86400), &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     files.iter().take(5).find_map(|f| {
-        lines(f).filter(|l| l.contains("\"rate_limits\"")).filter_map(|l| codex_logged(&l, now)).last()
+        let mut last = None;
+        lines(f, |l| {
+            if l.contains("\"rate_limits\"") {
+                last = codex_logged(l, now).or(last.take());
+            }
+        });
+        last
     })
 }
 
@@ -561,26 +567,68 @@ fn tally(dir: &Path, mut each: impl FnMut(&Path, &mut dyn FnMut(i64, &str, u64))
     Tokens { days, today, models }
 }
 
-fn lines(f: &Path) -> impl Iterator<Item = String> {
-    std::fs::File::open(f).into_iter().flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
+/// Linha maior que isto é anexo (imagem, arquivo lido), nunca uma resposta com contagem.
+const LINE_MAX: usize = 4 << 20;
+
+/// Passa cada linha de `f` para `each`, sempre na mesma memória: estes registros somam gigabytes, com
+/// linhas de vários MB.
+fn lines(f: &Path, mut each: impl FnMut(&str)) {
+    let Ok(file) = std::fs::File::open(f) else { return };
+    let mut file = BufReader::with_capacity(64 << 10, file);
+    let mut line = Vec::new();
+    let mut skip = false;
+    loop {
+        let Ok(chunk) = file.fill_buf() else { return };
+        if chunk.is_empty() {
+            break;
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let n = end.unwrap_or(chunk.len());
+        if line.len() + n > LINE_MAX {
+            skip = true;
+            line = Vec::new();
+        }
+        if !skip {
+            line.extend_from_slice(&chunk[..n]);
+        }
+        file.consume(n + end.is_some() as usize);
+        if end.is_some() {
+            if !skip && let Ok(s) = std::str::from_utf8(&line) {
+                each(s);
+            }
+            skip = false;
+            line.clear();
+        }
+    }
+    if !skip && !line.is_empty() && let Ok(s) = std::str::from_utf8(&line) {
+        each(s);
+    }
 }
 
 /// Claude Code: entrada + saída + cache de cada resposta, sem contar duas vezes a mesma (o
 /// Claude Code repete a linha a cada bloco da mensagem).
+/// Só o resumo do par: guardar o texto de cada resposta da semana ocupava vários MB.
+fn key(id: &str, req: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (id, req).hash(&mut h);
+    h.finish()
+}
+
 fn scan_claude(dir: &Path) -> Tokens {
     let mut seen = HashSet::new();
     tally(&dir.join("projects"), |f, add| {
-        for line in lines(f) {
+        lines(f, |line| {
             if !line.contains("\"usage\"") || !line.contains("\"assistant\"") {
-                continue;
+                return;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) else { return };
             let msg = &v["message"];
             if let (Some(id), Some(req)) = (msg["id"].as_str(), v["requestId"].as_str())
-                && !seen.insert(format!("{id}:{req}"))
+                && !seen.insert(key(id, req))
             {
-                continue;
+                return;
             }
             let u = &msg["usage"];
             let total: u64 = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
@@ -588,7 +636,7 @@ fn scan_claude(dir: &Path) -> Tokens {
                 .filter_map(|k| u[*k].as_u64())
                 .sum();
             add(ts, msg["model"].as_str().unwrap_or(""), total);
-        }
+        })
     })
 }
 
@@ -598,26 +646,26 @@ fn scan_codex(dir: &Path) -> Tokens {
     tally(&dir.join("sessions"), |f, add| {
         let mut model = String::new();
         let mut prev = 0u64;
-        for line in lines(f) {
+        lines(f, |line| {
             let ctx = line.contains("\"turn_context\"");
             if !ctx && !line.contains("\"token_count\"") {
-                continue;
+                return;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
             let pl = &v["payload"];
             if ctx {
                 if let Some(m) = pl["model"].as_str() {
                     model = m.to_string();
                 }
-                continue;
+                return;
             }
-            let Some(total) = pl["info"]["total_token_usage"]["total_tokens"].as_u64() else { continue };
+            let Some(total) = pl["info"]["total_token_usage"]["total_tokens"].as_u64() else { return };
             let delta = if total >= prev { total - prev } else { total };
             prev = total;
             if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
                 add(ts, &model, delta);
             }
-        }
+        })
     })
 }
 
@@ -1044,5 +1092,48 @@ mod tests {
         let warning = pace_warning(&limits, now, -3 * 3600).unwrap();
         assert!(warning.contains("18:05"), "{warning}");
         assert!(warning.contains("20:00"), "{warning}");
+    }
+
+    #[test]
+    fn le_linhas_curtas_e_pula_as_gigantes() {
+        let f = std::env::temp_dir().join(format!("lumina-linhas-{}.jsonl", std::process::id()));
+        let huge = "x".repeat(LINE_MAX + 10);
+        let long = "y".repeat(200_000);
+        std::fs::write(&f, format!("um\n\n{huge}\n{long}\ndois\n{huge}\nfim")).unwrap();
+        let mut got = Vec::new();
+        lines(&f, |l| got.push(l.len()));
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(got, [2, 0, 200_000, 4, 3]);
+    }
+
+    /// Tempo, CPU e memória da contagem de tokens nos registros de verdade.
+    /// `cargo test --release custo_da_contagem -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn custo_da_contagem() {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        fn private() -> f64 {
+            unsafe {
+                let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+                let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                let _ = GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as _, size);
+                m.PrivateUsage as f64 / 1048576.0
+            }
+        }
+        let before = private();
+        for turn in 1..=2 {
+            let work = std::thread::spawn(|| {
+                let at = Instant::now();
+                let t = scan_claude(&Provider::Claude.dir());
+                (at.elapsed().as_secs_f64(), t.days, t.models)
+            });
+            let mut peak = 0f64;
+            while !work.is_finished() {
+                peak = peak.max(private());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (took, days, models) = work.join().unwrap();
+            println!("volta {turn}: {took:.2} s, antes {before:.0} MB, pico {peak:.0} MB, depois {:.0} MB | dias {days:?} | {} modelos {}", private(), models.len(), models.iter().map(|m| m.1).sum::<u64>());
+        }
     }
 }

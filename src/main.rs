@@ -28,6 +28,7 @@ mod lens;
 mod load;
 mod music;
 mod stall;
+mod pack;
 mod panel;
 mod perf;
 mod power;

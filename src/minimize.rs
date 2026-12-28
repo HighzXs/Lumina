@@ -129,10 +129,10 @@ thread_local! {
     /// a janela e o estilo original.
     static PREHIDDEN: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
     /// Fotos das últimas janelas minimizadas: ao voltar, o bloco já sai com a foto.
-    static SHOTS: RefCell<Vec<(isize, Img)>> = const { RefCell::new(Vec::new()) };
+    static SHOTS: RefCell<Vec<(isize, Arc<Mutex<Kept>>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Fotos guardadas de janelas minimizadas (cada uma ~8 MB em 1080p).
+/// Fotos guardadas de janelas minimizadas (cada uma ~8 MB em 1080p, antes de compactar).
 const MAX_SHOTS: usize = 2;
 /// Prazo para a janela restaurada pelo dock aparecer (ms); passou, volta ao normal.
 const PREHIDE_MS: u32 = 1500;
@@ -511,8 +511,8 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i
         // quando a janela ganhou o foco.
         None if block_on() => {
             let cached = CACHE.lock().ok().and_then(|mut c| if c.as_ref().is_some_and(|c| c.hwnd == hwnd.0 as isize) { c.take() } else { None });
-            let Some(c) = cached else { return };
-            Pending::Shot(Shot { hwnd, w: c.img.w, h: c.img.h, px: c.img.px, rect: c.rect })
+            let Some((rect, img)) = cached.and_then(|c| Some((c.rect, c.img.open()?))) else { return };
+            Pending::Shot(Shot { hwnd, w: img.w, h: img.h, px: img.px, rect })
         }
         None => return,
     };
@@ -567,7 +567,7 @@ fn build(shot: Shot, target: RECT) -> Option<Job> {
     if crate::animcfg::effect() == crate::animcfg::Effect::Block {
         let radius = if unsafe { IsZoomed(shot.hwnd) }.as_bool() { 0.0 } else { 8.0 * unsafe { GetDpiForWindow(shot.hwnd) } as f32 / 96.0 };
         let (hwnd, rect) = (shot.hwnd, shot.rect);
-        remember(hwnd, &Img { w: shot.w, h: shot.h, px: shot.px.clone() });
+        remember(hwnd, Img { w: shot.w, h: shot.h, px: shot.px.clone() });
         let img = Img { w: shot.w, h: shot.h, px: shot.px };
         let mut m = Morph::new(hwnd, false, rect, target, Some(img), radius)?;
         // Foto em 1/2 e 1/4 já aqui (antes, no 1º quadro: ele levava 20–50 ms).
@@ -1063,6 +1063,42 @@ struct Img {
     w: usize,
     h: usize,
     px: Vec<u32>,
+}
+
+/// Foto à espera de uma animação, compactada quando dá.
+struct Kept {
+    w: usize,
+    h: usize,
+    px: Vec<u32>,
+    packed: Option<crate::pack::Packed>,
+}
+
+impl Kept {
+    fn new(img: Img) -> Self {
+        Self { w: img.w, h: img.h, px: img.px, packed: None }
+    }
+
+    /// Leva até uns 40 ms numa tela cheia de fotos: só em thread de fundo.
+    fn shrink(&mut self) {
+        if self.packed.is_none()
+            && let Some(p) = crate::pack::pack(&self.px)
+        {
+            self.packed = Some(p);
+            self.px = Vec::new();
+        }
+    }
+
+    fn take(&mut self) -> Option<Img> {
+        let px = match self.packed.take() {
+            Some(p) => p.unpack()?,
+            None => std::mem::take(&mut self.px),
+        };
+        (px.len() == self.w * self.h).then_some(Img { w: self.w, h: self.h, px })
+    }
+
+    fn open(mut self) -> Option<Img> {
+        self.take()
+    }
 }
 
 /// Forma do bloco num instante, em coordenadas do quadro.
@@ -1822,7 +1858,10 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_o
             let i = s.iter().position(|(h, _)| *h == hwnd.0 as isize)?;
             Some(s.remove(i).1)
         });
-        let saved = saved.filter(|img| img.w.abs_diff(rw) <= 2 && img.h.abs_diff(rh) <= 2);
+        let saved = saved.and_then(|kept| {
+            let mut kept = kept.lock().ok()?;
+            (kept.w.abs_diff(rw) <= 2 && kept.h.abs_diff(rh) <= 2).then(|| kept.take())?
+        });
         let has_photo = saved.is_some();
         let Some(mut m) = Morph::new(hwnd, true, rect, target, saved, radius) else {
             unhide(hwnd, ex);
@@ -1933,7 +1972,7 @@ fn restore_hidden() {
 struct Cached {
     hwnd: isize,
     rect: RECT,
-    img: Img,
+    img: Kept,
 }
 
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
@@ -1955,10 +1994,11 @@ fn cache_later(hwnd: HWND) {
             if GetForegroundWindow() != h || IsIconic(h).as_bool() {
                 return;
             }
-            if let Some(s) = snapshot(h)
-                && let Ok(mut c) = CACHE.lock()
-            {
-                *c = Some(Cached { hwnd: raw, rect: s.rect, img: Img { w: s.w, h: s.h, px: s.px } });
+            let Some(s) = snapshot(h) else { return };
+            let mut img = Kept::new(Img { w: s.w, h: s.h, px: s.px });
+            img.shrink();
+            if let Ok(mut c) = CACHE.lock() {
+                *c = Some(Cached { hwnd: raw, rect: s.rect, img });
             }
         }
     });
@@ -2154,6 +2194,18 @@ unsafe fn menu_open(hwnd: HWND) {
 mod bench {
     use super::*;
 
+    #[test]
+    fn foto_guardada_volta_igual() {
+        let img = || super::Img { w: 640, h: 400, px: (0..640 * 400u32).map(|i| 0xFF00_0000 | (i / 50)).collect() };
+        let mut raw = super::Kept::new(img());
+        assert!(raw.take().unwrap().px == img().px);
+        assert!(raw.take().is_none(), "já entregue");
+        let mut small = super::Kept::new(img());
+        small.shrink();
+        assert!(small.packed.is_some() && small.px.is_empty());
+        assert!(small.open().unwrap().px == img().px);
+    }
+
     /// Custo de desenhar a animação de abrir uma janela 1000×700 (60 quadros), normal e leve.
     /// `cargo test --release bench_morph -- --ignored --nocapture`
     #[test]
@@ -2287,14 +2339,25 @@ unsafe fn frame_rect(hwnd: HWND) -> Option<RECT> {
 }
 
 /// Guarda a foto da janela que está minimizando (para o bloco voltar já com ela).
-fn remember(hwnd: HWND, img: &Img) {
+fn remember(hwnd: HWND, img: Img) {
+    let kept = Arc::new(Mutex::new(Kept::new(img)));
+    let later = Arc::downgrade(&kept);
+    // Compacta depois da animação, que precisa do processador agora.
+    crate::bg::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        if let Some(kept) = later.upgrade()
+            && let Ok(mut kept) = kept.lock()
+        {
+            kept.shrink();
+        }
+    });
     SHOTS.with(|s| {
         let mut s = s.borrow_mut();
         s.retain(|(h, _)| *h != hwnd.0 as isize);
         if s.len() >= MAX_SHOTS {
             s.remove(0);
         }
-        s.push((hwnd.0 as isize, Img { w: img.w, h: img.h, px: img.px.clone() }));
+        s.push((hwnd.0 as isize, kept));
     });
 }
 
