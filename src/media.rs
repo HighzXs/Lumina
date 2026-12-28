@@ -12,7 +12,7 @@ use windows::Graphics::Imaging::{
     ColorManagementMode, ExifOrientationMode,
 };
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -100,8 +100,44 @@ pub fn refresh(action: Option<Action>) {
     });
 }
 
+/// Uma conexão só com o serviço de mídia do Windows, para a vida toda do dock. Pedir outra a cada
+/// leitura (de 2 em 2 s) deixava sobras: em 9 h eram 130 threads, 340 MB e quase um núcleo aqui, mais
+/// dois no serviço (`NPSMSvc`).
+static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
+
+fn manager() -> windows::core::Result<Manager> {
+    let Ok(mut kept) = MANAGER.lock() else { return Err(windows::core::Error::empty()) };
+    if let Some(m) = kept.as_ref() {
+        return Ok(m.clone());
+    }
+    // A conexão guardada só vale enquanto o ambiente COM existir, e as threads daqui são curtas.
+    static ALIVE: std::sync::Once = std::sync::Once::new();
+    ALIVE.call_once(|| unsafe {
+        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
+    });
+    let m = Manager::RequestAsync()?.join()?;
+    *kept = Some(m.clone());
+    Ok(m)
+}
+
+/// Sessão que está tocando; `None` = nenhuma. Com erro de verdade (o serviço reiniciou), a próxima
+/// leitura conecta de novo.
+fn session() -> windows::core::Result<Option<Session>> {
+    match manager()?.GetCurrentSession() {
+        Ok(s) => Ok(Some(s)),
+        // Sem sessão, o Windows responde "deu certo" com nada dentro.
+        Err(e) if e.code().is_ok() => Ok(None),
+        Err(e) => {
+            if let Ok(mut kept) = MANAGER.lock() {
+                *kept = None;
+            }
+            Err(e)
+        }
+    }
+}
+
 fn run(action: Action) -> windows::core::Result<bool> {
-    let s = Manager::RequestAsync()?.join()?.GetCurrentSession()?;
+    let Some(s) = session()? else { return Ok(false) };
     match action {
         Action::Previous => s.TrySkipPreviousAsync()?.join(),
         Action::PlayPause => s.TryTogglePlayPauseAsync()?.join(),
@@ -110,7 +146,7 @@ fn run(action: Action) -> windows::core::Result<bool> {
 }
 
 fn read() -> windows::core::Result<Option<Media>> {
-    let Ok(s) = Manager::RequestAsync()?.join()?.GetCurrentSession() else { return Ok(None) };
+    let Some(s) = session()? else { return Ok(None) };
     let props = s.TryGetMediaPropertiesAsync()?.join()?;
     let (title, artist) = (props.Title()?.to_string(), props.Artist()?.to_string());
     if title.is_empty() {
@@ -134,7 +170,7 @@ fn read() -> windows::core::Result<Option<Media>> {
 }
 
 /// Posição e duração (s) agora; o app informa a posição de quando ela foi atualizada.
-fn timeline(s: &windows::Media::Control::GlobalSystemMediaTransportControlsSession, playing: bool) -> Option<(f64, f64)> {
+fn timeline(s: &Session, playing: bool) -> Option<(f64, f64)> {
     let t = s.GetTimelineProperties().ok()?;
     let (start, end) = (t.StartTime().ok()?.Duration, t.EndTime().ok()?.Duration);
     let pos = t.Position().ok()?.Duration;
@@ -176,7 +212,7 @@ pub fn seek(frac: f64) {
         loop {
             let Some(f) = SEEK.lock().ok().and_then(|mut s| s.take()) else { break };
             let _ = (|| -> windows::core::Result<bool> {
-                let s = Manager::RequestAsync()?.join()?.GetCurrentSession()?;
+                let Some(s) = session()? else { return Ok(false) };
                 let t = s.GetTimelineProperties()?;
                 let (start, end) = (t.StartTime()?.Duration, t.EndTime()?.Duration);
                 let to = start + ((end - start) as f64 * f) as i64;
@@ -311,4 +347,42 @@ fn cover(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> windows
         .join()?
         .DetachPixelData()?;
     Ok(px.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cargo test ler_a_musica_nao_deixa_sobras -- --ignored --nocapture`: lê 600 vezes, como o dock faz
+    /// em 20 min, e confere que não sobram threads nem handles.
+    #[test]
+    #[ignore]
+    fn ler_a_musica_nao_deixa_sobras() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let handles = || unsafe {
+            let mut n = 0;
+            let _ = GetProcessHandleCount(GetCurrentProcess(), &mut n);
+            n
+        };
+        let read_many = |n: usize| {
+            for _ in 0..n {
+                std::thread::spawn(|| unsafe {
+                    let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                    let r = read();
+                    if init {
+                        CoUninitialize();
+                    }
+                    r.is_ok()
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        read_many(20);
+        let before = handles();
+        let at = std::time::Instant::now();
+        read_many(600);
+        println!("handles {before} -> {}, {:.2} ms por leitura", handles(), at.elapsed().as_secs_f64() * 1000.0 / 600.0);
+        assert!(handles() < before + 40);
+    }
 }
