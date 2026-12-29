@@ -36,6 +36,7 @@ mod preview;
 mod render;
 mod screen;
 mod settings;
+mod slim;
 mod stacks;
 mod status;
 mod still;

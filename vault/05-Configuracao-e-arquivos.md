@@ -14,7 +14,7 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 | `colors.db` | cache SQLite das cores dos apps |
 | `taskbar_state`, `minanimate_state`, `open_hidden` | estado para restaurar a barra do Windows / animacao nativa apos crash |
 | `lumina.log` / `.old.log` | diario curto + linhas `anim ...`; travadas trazem CPU, placa e RAM do momento; `mouse no dock:` = o zoom perdeu quadros (`stall::dock_rest`) |
-| `consumo.log` / `.old.log` | a cada 5 min: CPU e RAM do dock, CPU/placa/RAM do PC (`load.rs`) |
+| `consumo.log` / `.old.log` | a cada 5 min: CPU e RAM do dock (e quantas vezes o `slim.rs` soltou), CPU/placa/RAM do PC (`load.rs`) |
 | `pesados.txt` | em quantas sessoes cada programa pesou (pessoal; nao distribuir) |
 
 ## Chaves de `settings.txt` conhecidas

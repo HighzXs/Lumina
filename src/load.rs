@@ -85,6 +85,7 @@ fn run() {
     let mut judge = Judge::default();
     let mut habits = Habits::load();
     let mut sampled = Instant::now();
+    let mut slim = crate::slim::Slim::default();
     loop {
         std::thread::park_timeout(TICK);
         if crate::gamemode::tick() {
@@ -110,7 +111,8 @@ fn run() {
             }
             tell(2);
         }
-        meter.report(judge.on);
+        slim.tick();
+        meter.report(judge.on, &mut slim);
     }
 }
 
@@ -311,7 +313,7 @@ impl Meter {
     }
 
     /// De tempos em tempos, uma linha com o que o dock e o PC gastaram.
-    fn report(&mut self, tight: bool) {
+    fn report(&mut self, tight: bool, slim: &mut crate::slim::Slim) {
         self.tight += tight as u32;
         if self.since.elapsed() < REPORT || self.n == 0 {
             return;
@@ -319,8 +321,9 @@ impl Meter {
         let own = own_time();
         let used = (own - self.own.1) as f64 / 1e5 / self.own.0.elapsed().as_secs_f64();
         crate::log::usage(&format!(
-            "dock: CPU {used:.1}% de um núcleo, RAM {:.0} MB | PC: CPU média {:.0}%, pico {:.0}%; placa pico {:.0}%{}; RAM livre {:.1} GB{}",
+            "dock: CPU {used:.1}% de um núcleo, RAM {:.0} MB (soltou {} vezes) | PC: CPU média {:.0}%, pico {:.0}%; placa pico {:.0}%{}; RAM livre {:.1} GB{}",
             own_ram(),
+            slim.count(),
             self.cpu_sum / f64::from(self.n),
             self.cpu_max,
             self.gpu_max.0,
@@ -410,7 +413,7 @@ fn own_time() -> u64 {
 }
 
 /// Memória do dock na RAM (MB).
-fn own_ram() -> f64 {
+pub fn own_ram() -> f64 {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut m = PROCESS_MEMORY_COUNTERS::default();
     let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) };

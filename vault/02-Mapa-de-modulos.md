@@ -27,6 +27,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 - `screen.rs` - le um pedaco da tela pela placa de video (Desktop Duplication), para a foto ao vivo ([[04-Vidro-e-desfoque]]).
 - `still.rs` - foto borrada do plano de fundo para o vidro parado.
 - `stall.rs` - vigia de travamentos da thread do dock: registra mensagem lenta (>100 ms) e "TRAVOU" (>1 s sem responder), com o timer e a etapa mais demorada (`stall::step`).
+- `slim.rs` - com o dock parado, solta da RAM as DLLs que ele nao usa (algo externo le a memoria inteira e deixa 210 MB presos) e, depois de 90 s, tambem a memoria propria. Chamado pelo `load.rs`.
 - `load.rs` - vigia do PC numa thread propria: chama o modo jogo, mede CPU/GPU/RAM, decide o alivio (`tight`) e escreve o `consumo.log` ([[07-Integracao-com-o-otimizador]]).
 - `gamemode.rs` - modo jogo: detecta o jogo, diz o que cortar, mensagens `Lumina.*` ([[07-Integracao-com-o-otimizador]]).
 - `glassprof.rs` - ajustes do vidro (desfoque, saturacao, brilho, cor) e predefinicoes de vidro.

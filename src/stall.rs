@@ -104,8 +104,17 @@ pub fn start() {
 /// Quadros da animação do dock em andamento (zoom do mouse, subir e descer): espera entre um e outro.
 static GAPS: std::sync::Mutex<(Option<std::time::Instant>, Vec<f32>)> = std::sync::Mutex::new((None, Vec::new()));
 
+/// Hora do último quadro do dock ([`now_ms`]).
+static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Há quanto tempo o dock não anima.
+pub fn since_frame() -> Duration {
+    Duration::from_millis(now_ms().saturating_sub(LAST_FRAME.load(Ordering::Relaxed)))
+}
+
 /// Um quadro do dock vai ser desenhado agora.
 pub fn dock_frame() {
+    LAST_FRAME.store(now_ms(), Ordering::Relaxed);
     let Ok(mut g) = GAPS.lock() else { return };
     let now = std::time::Instant::now();
     if let Some(last) = g.0.replace(now)
