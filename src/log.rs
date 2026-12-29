@@ -1,6 +1,6 @@
 //! Diário curto de início e saída do dock em `%APPDATA%\Lumina\lumina.log`: quando o
 //! dock some sozinho, diz quem pediu a saída (menu, WM_CLOSE de fora, fim de sessão...) ou se
-//! ele travou. Passando de 64 KB, o arquivo vira `lumina.old.log` e recomeça.
+//! ele travou. A hora é a do pedido; quem grava é a thread do [`crate::disk`]. Passando de 64 KB, o arquivo vira `lumina.old.log` e recomeça.
 
 use std::io::Write;
 
@@ -24,6 +24,11 @@ fn write(name: &str, text: &str) {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02} [{pid}] {text}\r\n",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
+    let name = name.to_string();
+    crate::disk::run(move || append(&name, &entry));
+}
+
+fn append(name: &str, entry: &str) {
     let p = crate::apps::config_path().with_file_name(format!("{name}.log"));
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);

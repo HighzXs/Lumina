@@ -9,6 +9,7 @@ mod config;
 mod elevate;
 mod gamemode;
 mod control;
+mod disk;
 mod drag;
 mod bluetooth;
 mod brightness;
@@ -2159,6 +2160,7 @@ fn main() -> windows::core::Result<()> {
         }
         log::line(&format!("início (versão {})", env!("CARGO_PKG_VERSION")));
         bg::start();
+        disk::start();
 
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         register(hinst, w!("LuminaGlass"), Some(glass_proc))?;
@@ -2302,4 +2304,5 @@ unsafe fn teardown() {
     topbar::reset_shared_d2d();
     glass::shutdown();
     log::line("saída limpa");
+    disk::flush(std::time::Duration::from_secs(2));
 }

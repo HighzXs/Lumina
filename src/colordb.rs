@@ -2,14 +2,18 @@
 //! que vem com o Windows (winsqlite3.dll): sem crate nem binário extra.
 //!
 //! Tabela `colors(app TEXT PRIMARY KEY, color TEXT)`: `app` é o nome do exe em minúsculas
-//! (ex.: `brave.exe`) e `color` é `#RRGGBB`. Pode ser editada à mão; vale na próxima leitura.
+//! (ex.: `brave.exe`) e `color` é `#RRGGBB`. Pode ser editada à mão com o dock fechado.
 //!
 //! Tabela `tray(icon TEXT PRIMARY KEY, shown INTEGER)`: ícones da bandeja que ficam na barra
 //! (`shown` = 1) ou dentro da bandeja (0). `icon` é `exe#uid` (ex.: `discord.exe#1`).
+//!
+//! As duas são lidas inteiras uma vez; depois tudo responde da memória, e quem grava é a thread do
+//! [`crate::disk`]: o banco no disco já segurou a barra por 3,9 s.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::Mutex;
 
 #[allow(non_camel_case_types)]
 type sqlite3 = c_void;
@@ -104,23 +108,30 @@ fn run(db: *mut sqlite3, sql: &CStr, args: &[&str]) -> Option<Option<String>> {
     }
 }
 
-/// Cor guardada para o app, se houver.
-pub fn get(app: &str) -> Option<[u8; 3]> {
-    // Cache em memória: chamado a cada troca de app.
-    if let Some(c) = CACHE.with_borrow(|m| m.get(app).copied()) {
-        return c;
-    }
-    let c = load(app);
-    CACHE.with_borrow_mut(|m| m.insert(app.to_owned(), c));
-    c
+/// O que está no banco.
+#[derive(Default)]
+struct Mem {
+    colors: HashMap<String, [u8; 3]>,
+    tray: HashMap<String, bool>,
 }
 
-thread_local! {
-    static CACHE: RefCell<HashMap<String, Option<[u8; 3]>>> = RefCell::new(HashMap::new());
+static MEM: Mutex<Option<Mem>> = Mutex::new(None);
+
+fn with_mem<R>(f: impl FnOnce(&mut Mem) -> R) -> Option<R> {
+    let mut m = MEM.lock().ok()?;
+    Some(f(m.get_or_insert_with(|| Mem {
+        colors: pairs(c"SELECT group_concat(app || char(9) || color, char(10)) FROM colors", parse_color),
+        tray: pairs(c"SELECT group_concat(icon || char(9) || shown, char(10)) FROM tray", |v| Some(v.trim() != "0")),
+    })))
 }
 
-fn load(app: &str) -> Option<[u8; 3]> {
-    let hex = with_db(|db| run(db, c"SELECT color FROM colors WHERE app = ?1", &[app]).flatten())?;
+/// Linhas `chave<TAB>valor` de uma consulta.
+fn pairs<T>(sql: &CStr, value: impl Fn(&str) -> Option<T>) -> HashMap<String, T> {
+    let text = with_db(|db| run(db, sql, &[]).flatten()).unwrap_or_default();
+    text.lines().filter_map(|l| l.rsplit_once('\t').and_then(|(k, v)| Some((k.to_string(), value(v)?)))).collect()
+}
+
+fn parse_color(hex: &str) -> Option<[u8; 3]> {
     let hex = hex.trim().trim_start_matches('#');
     if hex.len() != 6 {
         return None;
@@ -129,20 +140,51 @@ fn load(app: &str) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+fn save(sql: &'static CStr, key: &str, value: String) {
+    let key = key.to_owned();
+    crate::disk::run(move || {
+        with_db(|db| run(db, sql, &[&key, &value]));
+    });
+}
+
+/// Cor guardada para o app, se houver.
+pub fn get(app: &str) -> Option<[u8; 3]> {
+    with_mem(|m| m.colors.get(app).copied()).flatten()
+}
+
 /// Guarda (ou troca) a cor do app.
 pub fn set(app: &str, [r, g, b]: [u8; 3]) {
-    CACHE.with_borrow_mut(|m| m.insert(app.to_owned(), Some([r, g, b])));
-    let hex = format!("#{r:02X}{g:02X}{b:02X}");
-    with_db(|db| run(db, c"INSERT OR REPLACE INTO colors (app, color) VALUES (?1, ?2)", &[app, &hex]));
+    with_mem(|m| m.colors.insert(app.to_owned(), [r, g, b]));
+    save(c"INSERT OR REPLACE INTO colors (app, color) VALUES (?1, ?2)", app, format!("#{r:02X}{g:02X}{b:02X}"));
 }
 
 /// Se o ícone da bandeja fica na barra; None se o usuário nunca escolheu.
 pub fn tray_shown(icon: &str) -> Option<bool> {
-    let v = with_db(|db| run(db, c"SELECT shown FROM tray WHERE icon = ?1", &[icon]).flatten())?;
-    Some(v.trim() != "0")
+    with_mem(|m| m.tray.get(icon).copied()).flatten()
 }
 
 /// Guarda se o ícone da bandeja fica na barra.
 pub fn set_tray_shown(icon: &str, shown: bool) {
-    with_db(|db| run(db, c"INSERT OR REPLACE INTO tray (icon, shown) VALUES (?1, ?2)", &[icon, if shown { "1" } else { "0" }]));
+    with_mem(|m| m.tray.insert(icon.to_owned(), shown));
+    save(c"INSERT OR REPLACE INTO tray (icon, shown) VALUES (?1, ?2)", icon, (shown as u8).to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn le_as_tabelas_inteiras_e_grava() {
+        let mut db = std::ptr::null_mut();
+        assert_eq!(unsafe { sqlite3_open(c":memory:".as_ptr(), &mut db) }, SQLITE_OK);
+        DB.set(Some(Db(db)));
+        with_db(|db| run(db, c"CREATE TABLE colors (app TEXT PRIMARY KEY, color TEXT NOT NULL)", &[]));
+        assert!(pairs(c"SELECT group_concat(app || char(9) || color, char(10)) FROM colors", parse_color).is_empty());
+        for (k, v) in [("brave.exe", "#0A0B0C"), ("a b.exe", "FFFFFF"), ("ruim.exe", "azul")] {
+            save(c"INSERT OR REPLACE INTO colors (app, color) VALUES (?1, ?2)", k, v.into());
+        }
+        let got = pairs(c"SELECT group_concat(app || char(9) || color, char(10)) FROM colors", parse_color);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got["brave.exe"], got["a b.exe"]), ([10, 11, 12], [255; 3]));
+    }
 }
