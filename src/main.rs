@@ -37,6 +37,7 @@ mod preview;
 mod render;
 mod screen;
 mod settings;
+mod skin;
 mod slim;
 mod stacks;
 mod status;
@@ -356,7 +357,7 @@ impl Dock {
         let size = self.m.max.ceil() as i32;
         if reload && size != self.icon_size {
             self.icon_size = size;
-            apps::reload_icons(&mut self.apps, size);
+            apps::reload_icons(&self.apps, size);
             self.stacks = stacks::Stacks::new(size);
         }
         self.glass_rect = None;
@@ -462,7 +463,7 @@ impl Dock {
         let icons_changed = mtime != self.icons_mtime;
         if icons_changed {
             self.icons_mtime = mtime;
-            apps::reload_icons(&mut self.apps, self.icon_size);
+            apps::reload_icons(&self.apps, self.icon_size);
         }
         stall::step("Lixeira");
         let stacks = self.stacks.refresh(icons_changed, trash);
@@ -1051,8 +1052,20 @@ fn dib(w: i32, h: i32) -> (HGDIOBJ, *mut u8) {
 /// Aplica as opções do dock mudadas nas Configurações (ver `Dock::apply_settings`).
 pub fn apply_settings(reload: bool) {
     with_docks(|d| d.apply_settings(reload));
+    restyle();
     if glass::mode() == glass::Mode::Still {
         still::refresh();
+    }
+}
+
+/// O tema dos ícones mudou? Pede os ícones no tema novo; os atuais ficam até eles chegarem.
+fn restyle() {
+    if skin::changed() {
+        with_docks(|d| {
+            apps::reload_icons(&d.apps, d.icon_size);
+            d.stacks.reload_icons();
+            d.redraw();
+        });
     }
 }
 
@@ -1978,6 +1991,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 animcfg::reload();
                 load::nudge();
                 apply_game();
+                restyle();
                 LRESULT(0)
             }
             load::WM_STATE => {
@@ -2006,7 +2020,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             return;
                         }
                         let mut hit = false;
-                        for app in d.apps.iter_mut().filter(|a| a.source == source && a.icon.is_none()) {
+                        for app in d.apps.iter_mut().filter(|a| a.source == source && (a.icon.is_none() || icon.is_some())) {
                             app.icon = icon.clone();
                             hit = true;
                         }
@@ -2052,6 +2066,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     d.theme = Theme::new(light_theme(), accent_color());
                     d.redraw();
                 });
+                restyle();
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             // Sem tratar, o DefWindowProc destrói a janela e o dock sai: fica no log quem pediu.
@@ -2147,6 +2162,8 @@ fn main() -> windows::core::Result<()> {
         return Ok(());
     }
     i18n::initialize();
+    // Anota o tema dos ícones com que o dock nasce.
+    skin::changed();
     update::after_update();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

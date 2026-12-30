@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
-use tiny_skia::{PathBuilder, PixmapMut, Rect, Stroke, Transform};
+use tiny_skia::{PathBuilder, Pixmap, PixmapMut, Rect, Stroke, Transform};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -53,6 +53,9 @@ const BAR_PAGE: usize = 3;
 const ANIM_PAGE: usize = 2;
 /// Editor da animação Bloco: abas + gráfico da curva e prévia ao vivo.
 const EDITOR_H: f32 = 216.0;
+/// Altura do cartão dos temas de ícones e lado de cada amostra.
+const SKINS_H: f32 = 104.0;
+const SKIN_SIDE: f32 = 46.0;
 /// Timer da prévia ao vivo (~60 quadros/s).
 const PREVIEW_TIMER: usize = 7;
 const CARD_RADIUS: f32 = 10.0;
@@ -128,6 +131,8 @@ enum Act {
     PresetApply(usize),
     PresetDelete(usize),
     PresetSave,
+    /// Tema dos ícones do dock.
+    Skin(crate::skin::Skin),
     /// Cor da tinta do vidro: índice em `glassprof::TINTS` (o último é a cor de destaque do Windows).
     Tint(usize),
     /// Predefinições do vidro: usar, apagar e salvar o ajuste atual.
@@ -164,6 +169,8 @@ enum Row {
 enum Block {
     Label(&'static str),
     Card(Vec<Row>),
+    /// Temas dos ícones, cada um com uma amostra.
+    Skins,
     /// Esquema da barra do topo: as três zonas com os módulos visíveis.
     Preview,
     /// Editor da animação Bloco: curva de velocidade e prévia ao vivo.
@@ -535,6 +542,10 @@ fn run(act: Act) {
         }
         Act::PresetDelete(i) => animprof::delete_preset(i),
         Act::PresetSave => preset_name_panel(false),
+        Act::Skin(s) => {
+            config::set_icon_theme(s);
+            crate::apply_settings(false);
+        }
         Act::Tint(i) => {
             config::set_glass_tint(tint_color(i));
             glass_changed();
@@ -601,6 +612,8 @@ fn blocks(page: usize) -> Vec<Block> {
         LOOK_PAGE => {
             let slider = |o: Opt, t: &'static str| Row::Slider(o, t, value(o), slider_label(o), true);
             vec![
+                Block::Label("Tema dos ícones"),
+                Block::Skins,
                 Block::Card(vec![
                     slider(Opt::Radius, "Arredondamento dos cantos"),
                     slider(Opt::Opacity, "Opacidade do fundo"),
@@ -816,6 +829,11 @@ impl Win {
                 Block::Label(t) => {
                     text(&tr(t), Font::Bold, [cx + 4.0 * s, y + 8.0 * s, cw, 24.0 * s], lead, pal.ink);
                     y += 36.0 * s;
+                    continue;
+                }
+                Block::Skins => {
+                    skins(&mut pm, &mut text, &pal, [cx, y, cw, SKINS_H * s], s, &mut zones);
+                    y += SKINS_H * s + 16.0 * s;
                     continue;
                 }
                 Block::Preview => {
@@ -1136,6 +1154,60 @@ impl Win {
             }
             _ => None,
         }
+    }
+}
+
+/// Amostras dos temas: o ícone do Explorador, que todo PC tem, em cada um.
+fn skin_samples(side: i32, light: bool) -> Vec<(crate::skin::Skin, Option<Pixmap>)> {
+    use crate::skin::{self, Skin};
+    thread_local! {
+        static DONE: RefCell<((i32, bool), Vec<(Skin, Option<Pixmap>)>)> = const { RefCell::new(((0, false), Vec::new())) };
+    }
+    DONE.with_borrow_mut(|(at, list)| {
+        if *at != (side, light) {
+            const APP: &str = r"C:\Windows\explorer.exe";
+            *at = (side, light);
+            *list = Skin::ALL.into_iter().map(|s| (s, skin::icon(APP, side, s.on(|| light)))).collect();
+        }
+        list.clone()
+    })
+}
+
+/// Cartão com os temas de ícones em `r`: amostra, nome e um anel no que está em uso.
+fn skins(
+    pm: &mut PixmapMut,
+    text: &mut impl FnMut(&str, Font, [f32; 4], DWRITE_TEXT_ALIGNMENT, [f32; 4]),
+    pal: &Palette,
+    [x, y, w, h]: [f32; 4],
+    s: f32,
+    zones: &mut Vec<Zone>,
+) {
+    let tf = Transform::identity();
+    if let Some(p) = rounded_rect(x, y, w, h, CARD_RADIUS * s) {
+        pm.fill_path(&p, &paint(pal.card), tiny_skia::FillRule::Winding, tf, None);
+    }
+    let side = (SKIN_SIDE * s).round();
+    let list = skin_samples(side as i32, crate::light_theme());
+    let pad = 8.0 * s;
+    let cell = (w - 2.0 * pad) / list.len() as f32;
+    let current = config::icon_theme();
+    for (i, (skin, icon)) in list.into_iter().enumerate() {
+        let r = [x + pad + i as f32 * cell, y + pad, cell, h - 2.0 * pad];
+        let (ix, iy) = ((r[0] + (cell - side) / 2.0).round(), (r[1] + 8.0 * s).round());
+        if let Some(icon) = icon {
+            let (iw, ih) = (icon.width() as f32, icon.height() as f32);
+            let k = side / iw.max(ih);
+            let to = Transform::from_row(k, 0.0, 0.0, k, ix + (side - iw * k) / 2.0, iy + (side - ih * k) / 2.0);
+            let quality = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+            pm.draw_pixmap(0, 0, icon.as_ref(), &quality, to, None);
+        }
+        let selected = skin == current;
+        if selected && let Some(p) = rounded_rect(ix - 5.0 * s, iy - 5.0 * s, side + 10.0 * s, side + 10.0 * s, 15.0 * s) {
+            pm.stroke_path(&p, &paint(pal.accent), &Stroke { width: 2.0 * s, ..Default::default() }, tf, None);
+        }
+        zones.push(Zone { r, radius: 8.0 * s, act: Act::Skin(skin) });
+        let ink = if selected { pal.ink } else { pal.dim };
+        text(&tr(skin.label()), Font::Small, [r[0], iy + side + 7.0 * s, cell, 18.0 * s], DWRITE_TEXT_ALIGNMENT_CENTER, ink);
     }
 }
 

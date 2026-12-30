@@ -180,6 +180,15 @@ pub fn set_pins_imported() {
     set_flag("pins_imported", true);
 }
 
+/// Tema dos ícones do dock (`skin.rs`). Padrão: os ícones como eles são.
+pub fn icon_theme() -> crate::skin::Skin {
+    get("icon_theme").map_or(crate::skin::Skin::Normal, |v| crate::skin::Skin::from_key(&v))
+}
+
+pub fn set_icon_theme(s: crate::skin::Skin) {
+    set("icon_theme", s.key().to_string());
+}
+
 /// Ampliação ao passar o mouse.
 pub fn magnify() -> bool {
     flag("magnify")

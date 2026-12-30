@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use tiny_skia::Pixmap;
+
+use crate::skin::Skin;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -91,11 +93,12 @@ pub fn load_pinned(icon_size: i32) -> Vec<App> {
         None => text,
     };
 
+    let look = crate::skin::current();
     let start = |pinned: bool| App {
         source: START.to_string(),
         key: START.to_string(),
         pinned,
-        icon: load_icon(START, icon_size),
+        icon: crate::skin::icon(START, icon_size, look),
         windows: Vec::new(),
         sep_after: false,
     };
@@ -126,7 +129,7 @@ pub fn load_pinned(icon_size: i32) -> Vec<App> {
         }
         apps.push(App {
             key: source_key(line),
-            icon: load_icon(line, icon_size),
+            icon: crate::skin::icon(line, icon_size, look),
             source: line.to_string(),
             pinned: true,
             windows: Vec::new(),
@@ -395,53 +398,66 @@ fn icon_override(source: &str) -> Option<String> {
         .filter(|p| Path::new(p).exists())
 }
 
-/// Recarrega os ícones de todos os apps (o arquivo de ícones trocados mudou).
-pub fn reload_icons(apps: &mut [App], size: i32) {
-    for app in apps.iter_mut() {
-        app.icon = load_icon(&app.source, size);
+/// O ícone deste app foi trocado por fora?
+pub fn has_override(source: &str) -> bool {
+    icon_override(source).is_some()
+}
+
+/// Pede de novo os ícones de todos os apps (tamanho, tema ou arquivo de ícones trocados mudou). Os
+/// atuais continuam na tela até os novos chegarem por [`WM_ICONS`].
+pub fn reload_icons(apps: &[App], size: i32) {
+    if let Ok(mut cache) = ICON_CACHE.lock() {
+        cache.clear();
+    }
+    for app in apps {
+        request_icon(&app.source, size);
     }
 }
 
 /// Ícone pronto (chega ao dock por [`WM_ICONS`]).
 pub const WM_ICONS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 97;
 
-/// Ícones já extraídos dos apps abertos (fonte, tamanho), para quem abre de novo não esperar.
-static ICON_CACHE: std::sync::Mutex<Vec<(String, i32, Pixmap)>> = std::sync::Mutex::new(Vec::new());
+/// Qual ícone: fonte, tamanho e tema.
+type IconKey = (String, i32, Skin);
+/// Ícones já extraídos dos apps abertos, para quem abre de novo não esperar.
+static ICON_CACHE: std::sync::Mutex<Vec<(IconKey, Pixmap)>> = std::sync::Mutex::new(Vec::new());
 /// Ícones pedidos e ainda não aplicados; e os que ficaram prontos.
-static ICON_PENDING: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
-static ICON_DONE: std::sync::Mutex<Vec<(String, i32, Option<Pixmap>)>> = std::sync::Mutex::new(Vec::new());
-static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(String, i32)>> = std::sync::OnceLock::new();
+static ICON_PENDING: std::sync::Mutex<Vec<IconKey>> = std::sync::Mutex::new(Vec::new());
+static ICON_DONE: std::sync::Mutex<Vec<(IconKey, Option<Pixmap>)>> = std::sync::Mutex::new(Vec::new());
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<IconKey>> = std::sync::OnceLock::new();
 const ICON_CACHE_MAX: usize = 48;
 
 fn cached_icon(source: &str, size: i32) -> Option<Pixmap> {
+    let look = crate::skin::current();
     let cache = ICON_CACHE.lock().ok()?;
-    cache.iter().find(|(s, z, _)| s == source && *z == size).map(|(_, _, p)| p.clone())
+    cache.iter().find(|((s, z, k), _)| s == source && *z == size && *k == look).map(|(_, p)| p.clone())
 }
 
-/// Pede o ícone de `source` à thread de ícones (uma vez por fonte e tamanho até chegar).
+/// Pede o ícone de `source` à thread de ícones no tema atual (uma vez até chegar).
 fn request_icon(source: &str, size: i32) {
+    let key: IconKey = (source.to_string(), size, crate::skin::current());
     let Ok(mut pending) = ICON_PENDING.lock() else { return };
-    if pending.iter().any(|(s, z)| s == source && *z == size) {
+    if pending.contains(&key) {
         return;
     }
-    pending.push((source.to_string(), size));
+    pending.push(key.clone());
     drop(pending);
     let tx = ICON_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(String, i32)>();
+        let (tx, rx) = std::sync::mpsc::channel::<IconKey>();
         crate::bg::spawn(move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             }
-            while let Ok((source, size)) = rx.recv() {
-                let icon = load_icon(&source, size);
+            while let Ok(key) = rx.recv() {
+                let icon = crate::skin::icon(&key.0, key.1, key.2);
                 if let (Some(p), Ok(mut cache)) = (&icon, ICON_CACHE.lock()) {
                     if cache.len() >= ICON_CACHE_MAX {
                         cache.remove(0);
                     }
-                    cache.push((source.clone(), size, p.clone()));
+                    cache.push((key.clone(), p.clone()));
                 }
                 if let Ok(mut done) = ICON_DONE.lock() {
-                    done.push((source, size, icon));
+                    done.push((key, icon));
                 }
                 unsafe {
                     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
@@ -453,16 +469,18 @@ fn request_icon(source: &str, size: i32) {
         });
         tx
     });
-    let _ = tx.send((source.to_string(), size));
+    let _ = tx.send(key);
 }
 
-/// Ícones que ficaram prontos desde a última vez: (fonte, tamanho, ícone).
+/// Ícones que ficaram prontos desde a última vez: (fonte, tamanho, ícone). Os de um tema que já não
+/// é o atual ficam de fora.
 pub fn take_icons() -> Vec<(String, i32, Option<Pixmap>)> {
     let done = ICON_DONE.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
     if let Ok(mut pending) = ICON_PENDING.lock() {
-        pending.retain(|(s, z)| !done.iter().any(|(ds, dz, _)| ds == s && dz == z));
+        pending.retain(|k| !done.iter().any(|(d, _)| d == k));
     }
-    done
+    let look = crate::skin::current();
+    done.into_iter().filter(|((_, _, k), _)| *k == look).map(|((s, z, _), icon)| (s, z, icon)).collect()
 }
 
 /// Ícone em alta resolução, como pixmap RGBA pré-multiplicado.

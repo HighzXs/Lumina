@@ -25,10 +25,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::apps::{App, load_icon};
+use crate::skin::{self, Skin};
 use crate::panel::{self, Event, Item, PanelContent, Widget};
 
 pub const DOWNLOADS: &str = "::downloads";
 pub const TRASH: &str = "::trash";
+/// Nome do ícone da Lixeira com algo dentro ([`source_icon`]).
+pub const TRASH_FULL_ICON: &str = "::trash-full";
 /// Ícones do tema MacTahoe instalado no PC (preferidos aos do Windows).
 const THEME: &str = r"C:\Icones\MacTahoe\sistema";
 /// A Lixeira na pasta do shell (ícone de reserva e abrir).
@@ -64,10 +67,10 @@ impl Stacks {
     }
 
     pub fn reload_icons(&mut self) {
-        let downloads = downloads_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let trash = if self.trash_full { "user-trash-full" } else { "user-trash" };
-        self.items[0].icon = themed("folder-download", &downloads, self.icon_size);
-        self.items[1].icon = themed(trash, TRASH_SHELL, self.icon_size);
+        let look = skin::current();
+        let trash = if self.trash_full { TRASH_FULL_ICON } else { TRASH };
+        self.items[0].icon = source_icon(DOWNLOADS, self.icon_size, look);
+        self.items[1].icon = source_icon(trash, self.icon_size, look);
     }
 
     /// Lixeira mudou de vazia para cheia (ou o contrário), ou os ícones do tema mudaram.
@@ -89,13 +92,26 @@ impl Stacks {
     }
 }
 
-/// Ícone do tema, se existir; senão o do Windows para `fallback`.
-fn themed(name: &str, fallback: &str, size: i32) -> Option<Pixmap> {
+/// Ícone de um item do dock no tema `look`; Downloads e Lixeira não são arquivos e saem daqui.
+pub fn source_icon(source: &str, size: i32, look: Skin) -> Option<Pixmap> {
+    let (name, fallback) = match source {
+        DOWNLOADS => ("folder-download", downloads_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+        TRASH => ("user-trash", TRASH_SHELL.to_string()),
+        TRASH_FULL_ICON => ("user-trash-full", TRASH_SHELL.to_string()),
+        _ => return skin::icon(source, size, look),
+    };
+    // O tema Dark tem um símbolo próprio para eles.
+    let own = if look == Skin::Dark { skin::icon(source, size, look) } else { None };
+    own.or_else(|| themed(name, &fallback, size, look))
+}
+
+/// Ícone do tema instalado no PC, se existir; senão o do Windows para `fallback`.
+fn themed(name: &str, fallback: &str, size: i32, look: Skin) -> Option<Pixmap> {
     let ico = PathBuf::from(THEME).join(format!("{name}.ico"));
     ico.exists()
-        .then(|| load_icon(&ico.to_string_lossy(), size))
+        .then(|| skin::icon(&ico.to_string_lossy(), size, look))
         .flatten()
-        .or_else(|| load_icon(fallback, size))
+        .or_else(|| skin::icon(fallback, size, look))
 }
 
 /// Pede ao shell um aviso (`msg` em `hwnd`) a cada mudança na Lixeira.
