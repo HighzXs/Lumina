@@ -100,8 +100,8 @@ pub fn source_icon(source: &str, size: i32, look: Skin) -> Option<Pixmap> {
         TRASH_FULL_ICON => ("user-trash-full", TRASH_SHELL.to_string()),
         _ => return skin::icon(source, size, look),
     };
-    // O tema Dark tem um símbolo próprio para eles.
-    let own = if look == Skin::Dark { skin::icon(source, size, look) } else { None };
+    // O tema Minimalista tem um símbolo próprio para eles.
+    let own = if look == Skin::Minimal { skin::icon(source, size, look) } else { None };
     own.or_else(|| themed(name, &fallback, size, look))
 }
 

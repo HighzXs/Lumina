@@ -1459,7 +1459,7 @@ mod icones_em_outra_thread {
         assert!(cached_icon(exe, 48).is_some());
         assert!(ICON_PENDING.lock().unwrap().is_empty());
         // O tema mudou com o ícone a caminho: o do tema antigo não chega ao dock.
-        let old = if crate::skin::current() == Skin::Dark { Skin::Light } else { Skin::Dark };
+        let old = if crate::skin::current() == Skin::Minimal { Skin::Light } else { Skin::Minimal };
         ICON_DONE.lock().unwrap().push(((exe.to_string(), 48, old), None));
         assert!(take_icons().is_empty());
     }

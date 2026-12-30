@@ -6,8 +6,8 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 - `main.rs` - `main`, estrutura `Dock`, laco, molas (`spring`), auto-ocultar, zoom, janelas de vidro/conteudo, timers. Ver [[01-Arquitetura]].
 - `render.rs` - layout com zoom estilo macOS (`layout`, `box_rect`) e desenho do dock (`draw`, `Theme`, tinta, Liquid Glass).
 - `apps.rs` - apps fixados e abertos, icones (app novo: extraido numa thread a parte, `WM_ICONS`, cache), acoes de clique, importacao dos fixados da barra do Windows.
-- `skin.rs` - temas dos icones do dock (`Skin`: Normal, Preto e branco, Grafite, Dark, Claro, Liquid Glass). Pega o icone em 256 px,
-  tira a placa colorida (`on_plate`) ou usa a silhueta, e poe num quadrado (`tile`). O Dark so tem preto e branco: divisas viram linhas
+- `skin.rs` - temas dos icones do dock (`Skin`: Normal, Preto e branco, Grafite, Minimalista, Claro, Liquid Glass). Pega o icone em 256 px,
+  tira a placa colorida (`on_plate`) ou usa a silhueta, e poe num quadrado (`tile`). O Minimalista so tem preto e branco: divisas viram linhas
   (`outline`) e os itens do Windows usam a fonte de icones dele (`symbol`; app novo do Windows: acrescentar ali). Roda na thread de icones;
   trocar o tema passa por `main::restyle`. Ver tudo com icones reais: teste ignorado `folha_dos_temas`.
 - `config.rs` - le/grava `settings.txt` (`get/set/flag/number`) e todos os getters das opcoes.

@@ -19,7 +19,7 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 
 ## Chaves de `settings.txt` conhecidas
 Dock: `icon_size`, `dock_radius`, `dock_opacity`, `dock_padding`, `icon_gap`, `dock_margin`, `magnify`, `magnify_scale`,
-`icon_theme` (normal/mono/graphite/dark/light/glass; ausente = normal), `autohide`, `show_downloads`, `show_trash`, `stacks`, `window_previews`, `dock_all_monitors`, `taskbar_mode`.
+`icon_theme` (normal/mono/graphite/minimal/light/glass; ausente = normal), `autohide`, `show_downloads`, `show_trash`, `stacks`, `window_previews`, `dock_all_monitors`, `taskbar_mode`.
 Vidro: `liquid_glass`, `own_blur`, `glass_blur`, `glass_sat`, `glass_bright`, `glass_tint`.
 
 Alivio com programa pesado (ausente = ligado): `relief`.

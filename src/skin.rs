@@ -1,5 +1,5 @@
 //! Temas dos ícones do dock: redesenha o ícone de cada app num estilo só (preto e branco, grafite,
-//! dark, claro ou Liquid Glass). A conversão acontece uma vez, ao carregar o ícone; depois o dock
+//! minimalista, claro ou Liquid Glass). A conversão acontece uma vez, ao carregar o ícone; depois o dock
 //! desenha a imagem pronta, como qualquer outra.
 //!
 //! O ícone vem grande do Windows ([`SOURCE`]) e vira um símbolo ([`Art`]): se ele já é uma placa
@@ -25,7 +25,7 @@ pub enum Skin {
     /// Quadrado cinza-escuro, desenho em tons de branco.
     Graphite,
     /// Preto puro e branco puro, sem meio-tom: só o contorno e as divisas do desenho.
-    Dark,
+    Minimal,
     /// Quadrado branco, desenho escuro.
     Light,
     /// Quadrado de vidro transparente, desenho branco.
@@ -36,7 +36,7 @@ pub enum Skin {
 
 impl Skin {
     /// Os que aparecem nas Configurações, na ordem.
-    pub const ALL: [Skin; 6] = [Skin::Normal, Skin::Mono, Skin::Graphite, Skin::Dark, Skin::Light, Skin::Glass];
+    pub const ALL: [Skin; 6] = [Skin::Normal, Skin::Mono, Skin::Graphite, Skin::Minimal, Skin::Light, Skin::Glass];
 
     /// Valor de `icon_theme` em `settings.txt`.
     pub fn key(self) -> &'static str {
@@ -44,7 +44,7 @@ impl Skin {
             Skin::Normal => "normal",
             Skin::Mono => "mono",
             Skin::Graphite => "graphite",
-            Skin::Dark => "dark",
+            Skin::Minimal => "minimal",
             Skin::Light => "light",
             Skin::Glass | Skin::GlassInk => "glass",
         }
@@ -59,7 +59,7 @@ impl Skin {
             Skin::Normal => "Normal",
             Skin::Mono => "Preto e branco",
             Skin::Graphite => "Grafite",
-            Skin::Dark => "Dark",
+            Skin::Minimal => "Minimalista",
             Skin::Light => "Claro",
             Skin::Glass | Skin::GlassInk => "Liquid Glass",
         }
@@ -91,7 +91,7 @@ pub fn icon(source: &str, size: i32, skin: Skin) -> Option<Pixmap> {
     if skin == Skin::Normal {
         return crate::apps::load_icon(source, size);
     }
-    if skin == Skin::Dark
+    if skin == Skin::Minimal
         && !crate::apps::has_override(source)
         && let Some(art) = symbol(source)
     {
@@ -105,7 +105,7 @@ pub fn dress(icon: &Pixmap, size: i32, skin: Skin) -> Option<Pixmap> {
     match skin {
         Skin::Normal => Some(icon.clone()),
         Skin::Mono => mono(icon, size),
-        Skin::Dark => Some(tile(&Art::of(icon, true)?, size, skin)),
+        Skin::Minimal => Some(tile(&Art::of(icon, true)?, size, skin)),
         _ => Some(tile(&Art::of(icon, false)?, size, skin)),
     }
 }
@@ -448,7 +448,7 @@ fn tile(art: &Art, size: i32, skin: Skin) -> Pixmap {
         let shine = edge * (0.25 + 0.75 * ((cx + cy) / s - 1.0).abs().powf(1.2));
         // Cinza e alfa do quadrado, e quanto de branco a borda soma.
         let (gray, alpha, shine) = match skin {
-            Skin::Dark => (0.0, body, 0.0),
+            Skin::Minimal => (0.0, body, 0.0),
             Skin::Light => (1.0 - 0.086 * t, body, 0.0),
             Skin::Glass | Skin::GlassInk => (1.0, body * (0.30 - 0.16 * t), shine * 0.85),
             _ => (0.227 - 0.133 * t, body, shine * 0.22),
@@ -463,7 +463,7 @@ fn tile(art: &Art, size: i32, skin: Skin) -> Pixmap {
             let j = (y - oy) * gw + x - ox;
             let v = if cover[j] > 0.0 { (lit[j] / cover[j]).min(1.0) } else { 0.0 };
             let ink = match skin {
-                Skin::Dark => 1.0,
+                Skin::Minimal => 1.0,
                 // Desenho de placa (brilho 1 em tudo) vira tinta escura; silhueta mantém os tons.
                 Skin::Light | Skin::GlassInk if art.shade.iter().all(|v| *v >= 1.0) => 0.11,
                 Skin::Light | Skin::GlassInk => 0.10 + 0.62 * v,
@@ -479,7 +479,7 @@ fn tile(art: &Art, size: i32, skin: Skin) -> Pixmap {
     out
 }
 
-/// Itens do próprio Windows, que no tema Dark usam o símbolo da fonte de ícones dele: o desenho
+/// Itens do próprio Windows, que no tema Minimalista usam o símbolo da fonte de ícones dele: o desenho
 /// original é cheio de volume e não vira um traço limpo.
 fn symbol(source: &str) -> Option<Art> {
     let s = source.to_lowercase();
@@ -662,12 +662,12 @@ mod tests {
         }
         assert_eq!(Skin::from_key("qualquer"), Skin::Normal);
         assert_eq!(Skin::Glass.on(|| true), Skin::GlassInk);
-        assert_eq!(Skin::Dark.on(|| true), Skin::Dark);
+        assert_eq!(Skin::Minimal.on(|| true), Skin::Minimal);
     }
 
     #[test]
     fn placa_sai_e_fica_o_desenho() {
-        let pm = dress(&plate(), 68, Skin::Dark).unwrap();
+        let pm = dress(&plate(), 68, Skin::Minimal).unwrap();
         assert_eq!((pm.width(), pm.height()), (68, 68));
         assert_eq!(at(&pm, 34, 34), [255, 255, 255, 255]);
         assert_eq!(at(&pm, 34, 4), [0, 0, 0, 255]);
@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn dark_abre_a_divisa_das_cores() {
-        let pm = dress(&shape(), 68, Skin::Dark).unwrap();
+        let pm = dress(&shape(), 68, Skin::Minimal).unwrap();
         // Branco dos dois lados e uma linha preta onde o vermelho encontra o verde.
         assert!(at(&pm, 24, 34)[0] > 250 && at(&pm, 44, 34)[0] > 250);
         assert!((32..36).any(|x| at(&pm, x, 34)[0] < 60));
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn nenhum_tema_deixa_cor_nem_estoura_o_alfa() {
         for icon in [plate(), shape()] {
-            for s in [Skin::Mono, Skin::Graphite, Skin::Dark, Skin::Light, Skin::Glass, Skin::GlassInk] {
+            for s in [Skin::Mono, Skin::Graphite, Skin::Minimal, Skin::Light, Skin::Glass, Skin::GlassInk] {
                 let pm = dress(&icon, 57, s).unwrap();
                 for p in pm.data().chunks_exact(4) {
                     assert!(p[0] == p[1] && p[1] == p[2] && p[0] <= p[3], "{s:?} {p:?}");
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn icone_estranho_nao_quebra() {
         // Vazio, minúsculo e de uma cor só.
-        assert!(dress(&Pixmap::new(50, 50).unwrap(), 48, Skin::Dark).is_none());
+        assert!(dress(&Pixmap::new(50, 50).unwrap(), 48, Skin::Minimal).is_none());
         assert!(dress(&Pixmap::new(2, 2).unwrap(), 48, Skin::Light).is_none());
         let mut flat = Pixmap::new(64, 20).unwrap();
         flat.fill(tiny_skia::Color::from_rgba8(200, 200, 200, 255));
@@ -826,7 +826,7 @@ mod tests {
         let step = S as u32 + 12;
         let mut sheet = Pixmap::new(list.len() as u32 * step + 12, 7 * step + 12).unwrap();
         sheet.fill(tiny_skia::Color::from_rgba8(70, 62, 110, 255));
-        let skins = [Skin::Normal, Skin::Mono, Skin::Graphite, Skin::Dark, Skin::Light, Skin::Glass, Skin::GlassInk];
+        let skins = [Skin::Normal, Skin::Mono, Skin::Graphite, Skin::Minimal, Skin::Light, Skin::Glass, Skin::GlassInk];
         for (r, skin) in skins.into_iter().enumerate() {
             let (mut worst, mut sum) = (0.0f32, 0.0f32);
             for (c, source) in list.iter().enumerate() {
