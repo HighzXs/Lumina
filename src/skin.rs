@@ -732,6 +732,64 @@ mod tests {
         }
     }
 
+    /// O dock inteiro em cada tema com o mouse passando: tempo de cada quadro e a imagem
+    /// (`target/dock_LxA.rgba`). O tema não pode pesar mais que os ícones normais.
+    #[test]
+    #[ignore]
+    fn quadro_do_dock_em_cada_tema() {
+        use crate::render::{Metrics, Theme, draw, layout};
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let list = [
+            crate::apps::START,
+            r"C:\Windows\explorer.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude",
+            r"shell:AppsFolder\com.squirrel.Discord.Discord",
+            r"C:\Program Files\WebDark\WebDark.exe",
+            crate::stacks::DOWNLOADS,
+            crate::stacks::TRASH,
+        ];
+        let m = Metrics::new(1.0);
+        let theme = Theme::new(false, None);
+        let (w, h) = (1000u32, m.window_height() as u32);
+        let mut sheet = Pixmap::new(w, h * Skin::ALL.len() as u32).unwrap();
+        for (r, look) in Skin::ALL.into_iter().enumerate() {
+            let apps: Vec<crate::apps::App> = list
+                .iter()
+                .map(|s| crate::apps::App {
+                    source: s.to_string(),
+                    key: s.to_string(),
+                    pinned: true,
+                    icon: crate::stacks::source_icon(s, m.max.ceil() as i32, look),
+                    windows: Vec::new(),
+                    sep_after: false,
+                })
+                .collect();
+            assert!(apps.iter().all(|a| a.icon.is_some()));
+            let refs: Vec<_> = apps.iter().collect();
+            let mut pm = Pixmap::new(w, h).unwrap();
+            let mut ms: Vec<f32> = (0..400)
+                .map(|i| {
+                    let slots = layout(refs.len(), &[8], w as f32, &m, 250.0 + i as f32 * 1.25, 1.0);
+                    let t = std::time::Instant::now();
+                    draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None, true);
+                    t.elapsed().as_secs_f32() * 1000.0
+                })
+                .collect();
+            ms.sort_by(f32::total_cmp);
+            println!("{look:?}: {:.2} ms por quadro, 99% abaixo de {:.2}", ms[200], ms[396]);
+            let slots = layout(refs.len(), &[8], w as f32, &m, 420.0, 1.0);
+            draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None, false);
+            sheet.draw_pixmap(0, (r as u32 * h) as i32, pm.as_ref(), &Default::default(), tiny_skia::Transform::identity(), None);
+        }
+        std::fs::write(format!("target/dock_{}x{}.rgba", sheet.width(), sheet.height()), sheet.data()).unwrap();
+    }
+
     /// Folha com ícones reais em todos os temas (`target/temas_LxA.rgba`) e o tempo de cada conversão.
     #[test]
     #[ignore]

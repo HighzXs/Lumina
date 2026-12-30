@@ -1157,20 +1157,54 @@ impl Win {
     }
 }
 
-/// Amostras dos temas: o ícone do Explorador, que todo PC tem, em cada um.
-fn skin_samples(side: i32, light: bool) -> Vec<(crate::skin::Skin, Option<Pixmap>)> {
+/// As amostras ficaram prontas ([`skin_samples`]).
+const WM_SAMPLES: u32 = WM_APP + 1;
+
+/// Tamanho das amostras e se o Windows está no tema claro.
+type SampleKey = (i32, bool);
+type Samples = Vec<(crate::skin::Skin, Option<Pixmap>)>;
+
+/// Amostras dos temas: o ícone do Explorador, que todo PC tem, em cada um. O shell leva até 250 ms
+/// na primeira vez, então elas saem noutra thread; até lá, só os nomes.
+fn skin_samples(side: i32, light: bool) -> Samples {
     use crate::skin::{self, Skin};
-    thread_local! {
-        static DONE: RefCell<((i32, bool), Vec<(Skin, Option<Pixmap>)>)> = const { RefCell::new(((0, false), Vec::new())) };
+    static DONE: std::sync::Mutex<Option<(SampleKey, Samples)>> = std::sync::Mutex::new(None);
+    const APP: &str = r"C:\Windows\explorer.exe";
+    let key = (side, light);
+    let empty = || Skin::ALL.into_iter().map(|s| (s, None)).collect();
+    let Ok(mut done) = DONE.lock() else { return empty() };
+    if let Some((_, list)) = done.as_ref().filter(|(k, _)| *k == key) {
+        return list.clone();
     }
-    DONE.with_borrow_mut(|(at, list)| {
-        if *at != (side, light) {
-            const APP: &str = r"C:\Windows\explorer.exe";
-            *at = (side, light);
-            *list = Skin::ALL.into_iter().map(|s| (s, skin::icon(APP, side, s.on(|| light)))).collect();
+    // Anota já o pedido, para os próximos quadros não pedirem de novo.
+    *done = Some((key, empty()));
+    crate::bg::spawn(move || {
+        let mut list: Samples = Vec::new();
+        unsafe {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            for s in Skin::ALL {
+                let mut icon = skin::icon(APP, side, s.on(|| light));
+                // A janela é BGRA; o ícone, RGBA.
+                if let Some(i) = icon.as_mut() {
+                    i.data_mut().chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                }
+                list.push((s, icon));
+            }
+            if com.is_ok() {
+                CoUninitialize();
+            }
         }
-        list.clone()
-    })
+        if let Ok(mut done) = DONE.lock()
+            && done.as_ref().is_some_and(|(k, _)| *k == key)
+        {
+            *done = Some((key, list));
+        }
+        unsafe {
+            let _ = PostMessageW(Some(hwnd()), WM_SAMPLES, WPARAM(0), LPARAM(0));
+        }
+    });
+    empty()
 }
 
 /// Cartão com os temas de ícones em `r`: amostra, nome e um anel no que está em uso.
@@ -1185,6 +1219,9 @@ fn skins(
     let tf = Transform::identity();
     if let Some(p) = rounded_rect(x, y, w, h, CARD_RADIUS * s) {
         pm.fill_path(&p, &paint(pal.card), tiny_skia::FillRule::Winding, tf, None);
+    }
+    if let Some(p) = rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, CARD_RADIUS * s - 0.5) {
+        pm.stroke_path(&p, &paint(pal.card_line), &Stroke { width: 1.0, ..Default::default() }, tf, None);
     }
     let side = (SKIN_SIDE * s).round();
     let list = skin_samples(side as i32, crate::light_theme());
@@ -1709,6 +1746,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             }
+            WM_SAMPLES => {
+                refresh();
+                LRESULT(0)
+            }
             WM_DPICHANGED => {
                 // Outro monitor (ou escala mudou): fontes na escala nova e o tamanho sugerido.
                 let scale = (wp.0 & 0xffff) as f32 / 96.0;
@@ -1791,4 +1832,47 @@ fn preset_name_panel(glass: bool) {
     }
     let item = RECT { left: pt.x - 10, top: pt.y - 10, right: pt.x + 10, bottom: pt.y + 10 };
     crate::panel::toggle("preset_name", item, || Box::new(Name(String::new(), glass)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Abre a janela de verdade na página Aparência, confere os seis temas e guarda a imagem
+    /// dela em `target/config_LxA.bgra`.
+    #[test]
+    #[ignore]
+    fn pagina_dos_temas() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        open();
+        assert!(!hwnd().is_invalid());
+        let t = Instant::now();
+        run(Act::Page(LOOK_PAGE));
+        with_win(|w| w.redraw());
+        println!("abrir a página: {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+        // As amostras avisam por mensagem quando ficam prontas.
+        let mut msg = MSG::default();
+        while t.elapsed().as_secs() < 10 && skin_samples(SKIN_SIDE as i32, crate::light_theme()).iter().any(|(_, i)| i.is_none()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("amostras prontas em {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        with_win(|w| {
+            let skins: Vec<_> = w.zones.iter().filter_map(|z| if let Act::Skin(s) = z.act { Some(s) } else { None }).collect();
+            assert_eq!(skins, crate::skin::Skin::ALL);
+            let b = w.buf.as_ref().unwrap();
+            let px = unsafe { std::slice::from_raw_parts(b.bits, (b.w * b.h * 4) as usize) };
+            std::fs::write(format!("target/config_{}x{}.bgra", b.w, b.h), px).unwrap();
+        });
+        unsafe {
+            let _ = DestroyWindow(hwnd());
+        }
+    }
 }
