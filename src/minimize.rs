@@ -328,6 +328,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONDOWN {
             PRESSED.store(0, Ordering::Relaxed);
+            // Só o último clique ensina onde fica o botão.
+            if let Ok(mut c) = LAST_SPOT.lock() {
+                *c = None;
+            }
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
             let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
             // Onde foi o clique: a janela que abrir logo depois nasce dali.
@@ -367,7 +371,70 @@ unsafe fn on_min_button(root: HWND, pt: POINT) -> Option<bool> {
         }
         let mut r = RECT::default();
         let boxed = GetWindowLongW(root, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 != 0;
-        (hit == HTCLIENT as usize && boxed && GetWindowRect(root, &mut r).is_ok() && own_buttons(r, pt, GetDpiForWindow(root) as f32 / 96.0)).then_some(false)
+        let scale = GetDpiForWindow(root) as f32 / 96.0;
+        // Só HTCLIENT: na área de arrastar (HTCAPTION) não há botão do app.
+        if hit != HTCLIENT as usize || !boxed || GetWindowRect(root, &mut r).is_err() || !own_buttons(r, pt, scale) {
+            return None;
+        }
+        let spot = (((r.right - pt.x) as f32 / scale) as i32, ((pt.y - r.top) as f32 / scale) as i32);
+        let mut pid = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        let app = crate::apps::process_path(pid).to_lowercase();
+        let known = learned(|l| l.get(&app).is_some_and(|k| same_button(*k, spot)));
+        if let Ok(mut c) = LAST_SPOT.lock() {
+            *c = Some((root.0 as isize, app, spot));
+        }
+        Some(known)
+    }
+}
+
+/// Último clique na área dos botões de um app que desenha os próprios: janela, app e lugar (distância
+/// da direita e do topo da janela, em pixels a 100%).
+static LAST_SPOT: Mutex<Option<(isize, String, (i32, i32))>> = Mutex::new(None);
+/// Onde fica o "_" de cada app desses, aprendido quando um clique ali minimizou a janela.
+static LEARNED: Mutex<Option<std::collections::HashMap<String, (i32, i32)>>> = Mutex::new(None);
+
+fn learned_file() -> std::path::PathBuf {
+    crate::apps::config_path().with_file_name("min_buttons.txt")
+}
+
+fn learned<R>(f: impl FnOnce(&mut std::collections::HashMap<String, (i32, i32)>) -> R) -> R {
+    let mut l = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    f(l.get_or_insert_with(|| read_learned(&std::fs::read_to_string(learned_file()).unwrap_or_default())))
+}
+
+/// Uma linha por app: `caminho.exe=direita,topo`.
+fn read_learned(text: &str) -> std::collections::HashMap<String, (i32, i32)> {
+    text.lines()
+        .filter_map(|l| {
+            let (app, at) = l.rsplit_once('=')?;
+            let (x, y) = at.split_once(',')?;
+            Some((app.to_string(), (x.trim().parse().ok()?, y.trim().parse().ok()?)))
+        })
+        .collect()
+}
+
+/// O mesmo botão? Eles têm de 28 a 46 pixels de largura.
+fn same_button(a: (i32, i32), b: (i32, i32)) -> bool {
+    a.0.abs_diff(b.0) <= 14 && a.1.abs_diff(b.1) <= 20
+}
+
+/// O último clique em botão próprio minimizou `hwnd` (`yes`) ou a foto cobriu à toa: guarda ou esquece.
+fn learn(hwnd: HWND, yes: bool) {
+    let Some((_, app, spot)) = LAST_SPOT.lock().ok().and_then(|mut c| c.take()).filter(|c| c.0 == hwnd.0 as isize && !c.1.is_empty()) else { return };
+    let text = learned(|l| {
+        if yes {
+            if l.get(&app).is_some_and(|k| same_button(*k, spot)) {
+                return None;
+            }
+            l.insert(app, spot);
+        } else {
+            l.remove(&app)?;
+        }
+        Some(l.iter().map(|(a, (x, y))| format!("{a}={x},{y}\n")).collect::<String>())
+    });
+    if let Some(t) = text {
+        let _ = std::fs::write(learned_file(), t);
     }
 }
 
@@ -423,6 +490,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 // Não minimizou (o app cancelou ou demora): a janela de verdade volta a aparecer.
                 let _ = KillTimer(Some(hwnd), TIMER_COVER);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                if let Some(h) = PENDING.with(|p| p.borrow().as_ref().map(|p| p.hwnd())) {
+                    learn(h, false);
+                }
             }
             WM_TIMER if wp.0 == TIMER_PREHIDE => {
                 let _ = KillTimer(Some(hwnd), TIMER_PREHIDE);
@@ -593,6 +663,7 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i
             unsafe {
                 let _ = KillTimer(Some(overlay()), TIMER_PENDING);
             }
+            learn(hwnd, true);
             p
         }
         // Sem foto do clique (botão "_" de app com barra própria, atalho...): usa a foto de
@@ -2348,6 +2419,88 @@ unsafe fn menu_open(hwnd: HWND) {
 mod bench {
     use super::*;
 
+    /// O clique no ícone do dock com a janela de outro programa (`target/prova/janela.py`): a foto tem de
+    /// cobrir a janela antes de ela sumir. `target/prova/ap` como APPDATA.
+    #[test]
+    #[ignore]
+    fn clique_no_dock_cobre_a_janela() {
+        crate::animcfg::set_who(crate::animcfg::Who::Lumina);
+        init();
+        let pump = |ms: u64| unsafe {
+            let t = Instant::now();
+            let mut msg = MSG::default();
+            while t.elapsed().as_millis() < ms as u128 {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut child = std::process::Command::new("python").arg("target/prova/janela.py").spawn().unwrap();
+        let mut win = HWND::default();
+        for _ in 0..40 {
+            pump(100);
+            if let Ok(h) = unsafe { FindWindowW(None, w!("teste do Lumina")) } {
+                win = h;
+                break;
+            }
+        }
+        assert!(!win.is_invalid());
+        pump(700);
+        let mut bad = 0;
+        for _ in 0..3 {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(win, true);
+            }
+            pump(700);
+            println!("em foco {}, ocupado {}, ligado {}", unsafe { GetForegroundWindow() } == win, busy(), on());
+            let t = Instant::now();
+            capture(win);
+            println!("foto {:.0} ms, pronta {}", t.elapsed().as_secs_f32() * 1000.0, PENDING.with(|p| p.borrow().is_some()));
+            cover_now(win);
+            let seen = unsafe { IsWindowVisible(overlay()) }.as_bool();
+            let _ = unsafe { ShowWindow(win, SW_MINIMIZE) };
+            let after = unsafe { IsWindowVisible(overlay()) }.as_bool();
+            let pending = PENDING.with(|p| p.borrow().is_some());
+            println!("cobriu {seen}, ainda depois de minimizar {after}, foto ainda à espera {pending}");
+            bad += (!seen) as u32;
+            pump(600);
+        }
+        // Botão desenhado pelo app: logo abaixo da barra de título já é HTCLIENT.
+        let _ = std::fs::remove_file(learned_file());
+        let mut covered = Vec::new();
+        for _ in 0..3 {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(win, true);
+            }
+            pump(700);
+            let r = unsafe { frame_rect(win) }.unwrap();
+            let ev = MSLLHOOKSTRUCT { pt: POINT { x: r.right - 100, y: r.top + 38 }, ..Default::default() };
+            let lp = LPARAM(&ev as *const _ as isize);
+            unsafe {
+                let root = GetAncestor(WindowFromPoint(ev.pt), GA_ROOT);
+                let mut hit = 0usize;
+                let ok = SendMessageTimeoutW(root, WM_NCHITTEST, WPARAM(0), LPARAM((ev.pt.x as u16 as isize) | ((ev.pt.y as u16 as isize) << 16)), SMTO_ABORTIFHUNG, 30, Some(&mut hit)).0;
+                let mut c = [0u16; 32];
+                let n = GetClassNameW(root, &mut c) as usize;
+                println!("alvo certo {}, classe {}, resposta {ok}, lugar {hit}", root == win, String::from_utf16_lossy(&c[..n]));
+                println!("ligado {}, ocupado {}", on(), busy());
+            }
+            unsafe { mouse_proc(HC_ACTION as i32, WPARAM(WM_LBUTTONDOWN as usize), lp) };
+            pump(80);
+            unsafe { mouse_proc(HC_ACTION as i32, WPARAM(WM_LBUTTONUP as usize), lp) };
+            pump(15);
+            covered.push(unsafe { IsWindowVisible(overlay()) }.as_bool());
+            let _ = unsafe { ShowWindow(win, SW_MINIMIZE) };
+            pump(600);
+        }
+        println!("botão do app, cobriu: {covered:?}; {}", std::fs::read_to_string(learned_file()).unwrap_or_default());
+        let _ = child.kill();
+        shutdown();
+        assert_eq!(bad, 0);
+        assert_eq!(covered, [false, true, true], "aprende na primeira");
+    }
+
     /// Filma uma janela nossa minimizando: nada pode sumir e voltar. `target/prova/ap` como APPDATA.
     #[test]
     #[ignore]
@@ -2442,6 +2595,15 @@ mod bench {
         assert_eq!(new, 0);
     }
 
+
+    #[test]
+    fn botao_aprendido_vale_so_para_ele() {
+        let l = read_learned("c:\\a=b\\discord.exe=70,12\nlixo\nx.exe=a,b\n");
+        assert_eq!(l.len(), 1);
+        let min = l["c:\\a=b\\discord.exe"];
+        assert!(same_button(min, (62, 20)), "outro ponto do mesmo botão");
+        assert!(!same_button(min, (42, 12)), "maximizar, ao lado");
+    }
 
     #[test]
     fn botoes_do_proprio_app_ficam_no_canto() {

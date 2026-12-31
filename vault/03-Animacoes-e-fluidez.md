@@ -89,3 +89,9 @@ e voltar 0,2 s depois. Filmado em 4 de 5. Agora so anima a volta quando foi o do
 no resto ela aparece direto. A foto de reserva a cada troca de foco vem da tela (`screen_shot`), nao do PrintWindow.
 Botoes de minimizar proprios em cima dos apps: descartado (exigiria injetar codigo em cada app; anticheat). O gancho do clique ja faz
 a parte util: a foto entra antes de o app receber o clique.
+
+## Apps com botoes proprios (2026-12-31)
+Discord, Claude e Spotify respondem HTCLIENT em cima do "_": a dock fotografava e nao cobria (24 de 25 minimizadas do dono). Agora ela
+aprende: clique no canto que terminou em minimizar grava o lugar em `min_buttons.txt` (por .exe); os proximos cobrem. Se cobrir e a
+janela nao minimizar em 350 ms, esquece. A primeira vez em cada app ainda pode piscar.
+No registro, "mouse no dock" tambem sai quando o dock so aparece ou some: nao prova clique nele.
