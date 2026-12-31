@@ -108,6 +108,8 @@ struct Work {
     msg: u32,
     wparam: usize,
     step: &'static str,
+    /// Janela que recebeu a mensagem (0 = nenhuma).
+    hwnd: isize,
 }
 
 /// Animação do dock em andamento (zoom do mouse, subir e descer).
@@ -125,7 +127,7 @@ struct Run {
 }
 
 static RUN: Mutex<Run> =
-    Mutex::new(Run { last: None, gaps: Vec::new(), works: Vec::new(), work: Work { ms: 0.0, msg: 0, wparam: 0, step: "" }, faults: 0, smooth: 0 });
+    Mutex::new(Run { last: None, gaps: Vec::new(), works: Vec::new(), work: Work { ms: 0.0, msg: 0, wparam: 0, step: "", hwnd: 0 }, faults: 0, smooth: 0 });
 
 /// Quando a mensagem atual começou (a marca de [`begin`] só tem milissegundos).
 static WORK_AT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -197,7 +199,7 @@ fn lost_frames(gaps: &[f32], works: &[Work]) -> Option<String> {
         }
         late += 1;
         if let Some(w) = works.get(i).filter(|_| late <= 6) {
-            let what = if w.msg == 0 { "quadro".into() } else { format!("mensagem {:#x} ({})", w.msg, w.wparam) };
+            let what = if w.msg == 0 { "quadro".into() } else { format!("mensagem {:#x} ({}) em {}", w.msg, w.wparam, class(Some(HWND(w.hwnd as *mut _)))) };
             why += &format!(" [aos {at:.0}: {g:.0} ms, {what} {:.1} ms {}]", w.ms, w.step);
         }
     }
@@ -256,7 +258,7 @@ pub fn end(at: u64, msg: u32, wparam: usize, hwnd: Option<HWND>) {
                 s.worst.0
             })
             .unwrap_or("");
-        r.work = Work { ms, msg, wparam, step };
+        r.work = Work { ms, msg, wparam, step, hwnd: hwnd.map_or(0, |h| h.0 as isize) };
     }
     let took = now_ms().saturating_sub(at);
     let stuck = REPORTED.swap(false, Ordering::AcqRel);
@@ -302,9 +304,93 @@ mod tests {
         let mut one = smooth;
         one[10] = 33.0;
         let mut works = vec![Work::default(); 60];
-        works[10] = Work { ms: 21.0, msg: 0x113, wparam: 2, step: "Lixeira" };
+        works[10] = Work { ms: 21.0, msg: 0x113, wparam: 2, step: "Lixeira", hwnd: 0 };
         let text = lost_frames(&one, &works).unwrap();
-        assert!(text.contains("1 atrasados") && text.contains("mensagem 0x113 (2) 21.0 ms Lixeira"), "{text}");
+        assert!(text.contains("1 atrasados") && text.contains("mensagem 0x113 (2) em (thread) 21.0 ms Lixeira"), "{text}");
+    }
+
+    /// Conta, por `SEGUNDOS` (60), os quadros do dock instalado que chegam mesmo à tela principal.
+    /// Só escuta: passe o mouse no dock enquanto roda.
+    #[test]
+    #[ignore]
+    fn quadros_na_tela() {
+        use windows::Win32::Foundation::{FILETIME, HMODULE, RECT};
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDevice};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1, IDXGIOutput1};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+        use windows::core::Interface;
+        let secs = std::env::var("SEGUNDOS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let cpu = || unsafe {
+            let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let _ = windows::Win32::System::Threading::GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
+            let n = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
+            (n(i), n(k) + n(u))
+        };
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let f: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            let mut found = None;
+            for a in (0..8).map_while(|i| f.EnumAdapters1(i).ok()) {
+                for o in (0..8).map_while(|i| a.EnumOutputs(i).ok()) {
+                    let r = o.GetDesc().unwrap().DesktopCoordinates;
+                    if (r.left, r.top) == (0, 0) {
+                        found = Some((a.clone(), o));
+                    }
+                }
+            }
+            let (adapter, output) = found.expect("tela principal");
+            let mut device = None;
+            D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&mut device), None, None).unwrap();
+            let dup = output.cast::<IDXGIOutput1>().unwrap().DuplicateOutput(&device.unwrap()).unwrap();
+            let mut hz = 0i64;
+            windows::Win32::System::Performance::QueryPerformanceFrequency(&mut hz).unwrap();
+            let dock = FindWindowW(windows::core::w!("Lumina"), None).unwrap();
+            let (t0, mut run, mut load) = (Instant::now(), Vec::<i64>::new(), cpu());
+            let mut rects = vec![RECT::default(); 256];
+            let close = |run: &mut Vec<i64>, load: &mut (f64, f64)| {
+                if run.len() >= 15 {
+                    let gaps: Vec<f64> = run.windows(2).map(|w| (w[1] - w[0]) as f64 * 1000.0 / hz as f64).collect();
+                    let total: f64 = gaps.iter().sum();
+                    let now = cpu();
+                    let busy = 100.0 * (1.0 - (now.0 - load.0) / (now.1 - load.1).max(1.0));
+                    let t = windows::Win32::System::SystemInformation::GetLocalTime();
+                    println!(
+                        "{:02}:{:02}:{:02} {} quadros em {total:.0} ms ({:.0}/s), {} perdidos, pior {:.0} ms, PC {busy:.0}%",
+                        t.wHour, t.wMinute, t.wSecond, run.len(), gaps.len() as f64 * 1000.0 / total,
+                        gaps.iter().map(|g| ((g / 16.67).round() as i64 - 1).max(0)).sum::<i64>(),
+                        gaps.iter().copied().fold(0.0, f64::max)
+                    );
+                }
+                run.clear();
+                *load = cpu();
+            };
+            while t0.elapsed().as_secs() < secs {
+                let (mut info, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
+                if dup.AcquireNextFrame(150, &mut info, &mut res).is_err() {
+                    close(&mut run, &mut load);
+                    continue;
+                }
+                let mut need = 0u32;
+                let bytes = (rects.len() * size_of::<RECT>()) as u32;
+                let mut d = RECT::default();
+                let _ = GetWindowRect(dock, &mut d);
+                if info.LastPresentTime != 0 && dup.GetFrameDirtyRects(bytes, rects.as_mut_ptr(), &mut need).is_ok() {
+                    let half = (d.bottom - d.top) / 2;
+                    let hit = rects[..need as usize / size_of::<RECT>()].iter().any(|r| {
+                        r.bottom.min(d.bottom) - r.top.max(d.top) >= half && r.right.min(d.right) - r.left.max(d.left) >= 300
+                    });
+                    if run.last().is_some_and(|l| (info.LastPresentTime - l) as f64 / hz as f64 > 0.15) {
+                        close(&mut run, &mut load);
+                    }
+                    if hit {
+                        run.push(info.LastPresentTime);
+                    }
+                }
+                let _ = dup.ReleaseFrame();
+            }
+            close(&mut run, &mut load);
+        }
     }
 
     #[test]
