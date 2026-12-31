@@ -59,7 +59,9 @@ animado) espaca as fotos ate 10/s; mudanca forte volta a 30/s (60 com a lente). 
 threads (`own_windows`). Foto do dock: 1,95 -> 1,17 ms de CPU. Dock a vista com o fundo parado: 0,8% de um nucleo no total.
 Etapas: `cargo test --release etapas_da_foto -- --ignored --nocapture`.
 
-Falhou: vidro parado por 30 s (`broken`) e nova tentativa; nunca volta a esconder o dock das capturas.
+Demora nao e defeito (2026-12-31): passou de 500 ms, o vidro segue com a foto anterior e nada novo e pedido ate aquela
+terminar. Presa por mais de 8 s, ou sem imagem: plano de fundo (`broken`), e volta sozinho. Antes a demora descartava a thread
+e o lancador ficava 30 s com o papel de parede por cima do Discord. Nunca voltar a esconder o dock das capturas.
 Testes de tela: `cargo test --release lupa_ -- --ignored --nocapture`.
 
 ## Foto ao vivo fora da thread do dock

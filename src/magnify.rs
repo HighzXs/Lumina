@@ -11,8 +11,9 @@
 //! programa. Por isso há uma janela por tamanho ([`Lens`]), em poucos tamanhos arredondados.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -24,15 +25,29 @@ use windows::Win32::UI::Magnification::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows, EnumWindows, GetMessageW, GetWindowThreadProcessId, IsWindowVisible, MSG,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_QUIT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP,
     WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
-/// Sem resposta por este tempo, a foto falha.
+/// Quanto uma foto espera. Passou disso (PC engasgado), o vidro segue com a anterior, e nada novo é
+/// pedido até esta terminar: demora não é defeito.
 const LIMIT: Duration = Duration::from_millis(500);
-/// Falhou: só tenta de novo depois disto.
-const RETRY: Duration = Duration::from_secs(30);
+/// Presa por mais que isto, o vidro mostra o plano de fundo até ela responder.
+const STUCK: u64 = 8_000;
+/// Sem imagem: tenta de novo depois disto (ms).
+const RETRY: u64 = 2_000;
+/// A Lupa não existe neste PC: demora mais para tentar de novo (ms).
+const RETRY_NONE: u64 = 30_000;
+
+/// Hora (ms desde que o PC ligou) em que saiu o pedido ainda sem resposta (0 = nenhum).
+static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Não tentar antes desta hora.
+static NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.max(1)
+}
 
 enum Ask {
     Shot(RECT, Sender<Option<Vec<u8>>>),
@@ -41,47 +56,69 @@ enum Ask {
 }
 
 struct Desk {
-    thread: u32,
+    /// Thread da Lupa (0 = ainda nascendo: ela olha os pedidos assim que ficar pronta).
+    thread: Arc<AtomicU32>,
     tx: Sender<Ask>,
 }
 
-static DESK: Mutex<Option<Desk>> = Mutex::new(None);
-static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Pixels BGRA de `area` (coordenadas da tela, dentro de um monitor), sem as janelas deste processo. O
-/// quarto byte não vale nada. `None` = não deu.
-pub fn read(area: RECT) -> Option<Vec<u8>> {
-    if area.right <= area.left || area.bottom <= area.top || broken() {
-        return None;
-    }
-    let mut desk = DESK.lock().ok()?;
-    if desk.is_none() {
-        *desk = open();
-    }
-    let got = desk.as_ref().ok_or("não abriu").and_then(|d| {
-        let (reply, answer) = channel();
-        d.tx.send(Ask::Shot(area, reply)).map_err(|_| "a thread acabou")?;
-        unsafe { PostThreadMessageW(d.thread, WM_APP, WPARAM(0), LPARAM(0)) }.map_err(|_| "a thread não recebe")?;
-        answer.recv_timeout(LIMIT).map_err(|_| "demorou demais")?.ok_or("sem imagem")
-    });
-    if let Err(why) = &got {
-        // Presa ou morta: a próxima tentativa usa outra. Sem imagem, a mesma serve.
-        if *why != "sem imagem"
-            && let Some(d) = desk.take()
-        {
-            let _ = unsafe { PostThreadMessageW(d.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+impl Desk {
+    fn send(&self, ask: Ask) -> bool {
+        if self.tx.send(ask).is_err() {
+            return false;
         }
-        *FAILED.lock().ok()? = Some(Instant::now());
-        crate::log::line(&format!("vidro: a Lupa do Windows falhou ({why}); tenta de novo em 30 s"));
-        #[cfg(test)]
-        println!("Lupa falhou: {why}, área {area:?}");
+        let id = self.thread.load(Ordering::SeqCst);
+        id == 0 || unsafe { PostThreadMessageW(id, WM_APP, WPARAM(0), LPARAM(0)) }.is_ok()
     }
-    got.ok()
 }
 
-/// A última leitura falhou e ainda não é hora de tentar de novo?
+static DESK: Mutex<Option<Desk>> = Mutex::new(None);
+
+/// Pixels BGRA de `area` (coordenadas da tela, dentro de um monitor), sem as janelas deste processo. O
+/// quarto byte não vale nada. `None` = não deu agora.
+pub fn read(area: RECT) -> Option<Vec<u8>> {
+    if area.right <= area.left || area.bottom <= area.top || now() < NOT_BEFORE.load(Ordering::SeqCst) {
+        return None;
+    }
+    let (reply, answer) = channel();
+    {
+        let mut desk = DESK.lock().ok()?;
+        // A anterior ainda não terminou.
+        if ASKED.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        ASKED.store(now(), Ordering::SeqCst);
+        if !desk.get_or_insert_with(open).send(Ask::Shot(area, reply)) {
+            *desk = None;
+        }
+    }
+    match answer.recv_timeout(LIMIT) {
+        Ok(Some(px)) => Some(px),
+        Ok(None) => fail("sem imagem", RETRY),
+        Err(RecvTimeoutError::Timeout) => {
+            crate::log::line("vidro: a leitura da tela demorou; segue a imagem anterior");
+            None
+        }
+        // A thread acabou sem responder: não há Lupa.
+        Err(RecvTimeoutError::Disconnected) => {
+            if let Ok(mut d) = DESK.lock() {
+                *d = None;
+            }
+            ASKED.store(0, Ordering::SeqCst);
+            fail("não abriu", RETRY_NONE)
+        }
+    }
+}
+
+fn fail(why: &str, wait: u64) -> Option<Vec<u8>> {
+    NOT_BEFORE.store(now() + wait, Ordering::SeqCst);
+    crate::log::line(&format!("vidro: a Lupa do Windows falhou ({why}); tenta de novo em {} s", wait / 1000));
+    None
+}
+
+/// Não há como ler a tela agora: o vidro usa o plano de fundo até voltar.
 pub fn broken() -> bool {
-    FAILED.lock().is_ok_and(|f| f.is_some_and(|t| t.elapsed() < RETRY))
+    let asked = ASKED.load(Ordering::SeqCst);
+    now() < NOT_BEFORE.load(Ordering::SeqCst) || (asked != 0 && now().saturating_sub(asked) > STUCK)
 }
 
 /// Solta a memória da Lupa (saiu do desfoque ao vivo). A thread fica, dormindo: depois de encerrada, a
@@ -89,47 +126,50 @@ pub fn broken() -> bool {
 pub fn release() {
     if let Ok(d) = DESK.lock()
         && let Some(d) = &*d
-        && d.tx.send(Ask::Rest).is_ok()
     {
-        let _ = unsafe { PostThreadMessageW(d.thread, WM_APP, WPARAM(0), LPARAM(0)) };
+        d.send(Ask::Rest);
     }
 }
 
-fn open() -> Option<Desk> {
+fn open() -> Desk {
     let (tx, rx) = channel::<Ask>();
-    let (up, ready) = channel::<Option<u32>>();
-    crate::bg::spawn(move || run(rx, up));
-    let thread = ready.recv_timeout(LIMIT * 4).ok()??;
-    Some(Desk { thread, tx })
+    let thread = Arc::new(AtomicU32::new(0));
+    let id = thread.clone();
+    crate::bg::spawn(move || run(rx, id));
+    Desk { thread, tx }
 }
 
-fn run(rx: Receiver<Ask>, up: Sender<Option<u32>>) {
+fn run(rx: Receiver<Ask>, id: Arc<AtomicU32>) {
     unsafe {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // cria a fila antes de publicar o id
         if !MagInitialize().as_bool() {
-            let _ = up.send(None);
             return;
         }
-        if let Ok(host) = host() {
-            let _ = up.send(Some(GetCurrentThreadId()));
-            let mut lenses: Vec<Lens> = Vec::new();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                if msg.hwnd.is_invalid() && msg.message == WM_APP {
-                    for ask in rx.try_iter() {
-                        match ask {
-                            Ask::Shot(area, reply) => drop(reply.send(shoot(host, &mut lenses, area))),
-                            Ask::Rest => lenses.clear(),
-                        }
+        let Ok(host) = host() else { return };
+        let mut lenses: Vec<Lens> = Vec::new();
+        let mut serve = || {
+            for ask in rx.try_iter() {
+                match ask {
+                    Ask::Shot(area, reply) => {
+                        #[cfg(test)]
+                        std::thread::sleep(Duration::from_millis(tests::SLOW.swap(0, Ordering::SeqCst)));
+                        let px = shoot(host, &mut lenses, area);
+                        ASKED.store(0, Ordering::SeqCst);
+                        let _ = reply.send(px);
                     }
-                } else {
-                    DispatchMessageW(&msg);
+                    Ask::Rest => lenses.clear(),
                 }
             }
-            drop(lenses);
-            let _ = DestroyWindow(host);
-        } else {
-            let _ = up.send(None);
+        };
+        id.store(GetCurrentThreadId(), Ordering::SeqCst);
+        serve(); // o que chegou enquanto a thread nascia
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_APP {
+                serve();
+            } else {
+                DispatchMessageW(&msg);
+            }
         }
     }
 }
@@ -249,8 +289,11 @@ unsafe fn shoot(host: HWND, lenses: &mut Vec<Lens>, area: RECT) -> Option<Vec<u8
     }
 }
 
+/// Intervalo da volta completa por todas as janelas do PC.
+const SWEEP: Duration = Duration::from_millis(100);
+
 /// Janelas visíveis deste processo. Perguntar a todas as janelas do PC a cada foto era um sexto do gasto:
-/// aqui só se olha as threads da Lumina que têm janela, e a volta completa (thread nova) sai a cada segundo.
+/// aqui só se olha as threads da Lumina que têm janela, e a volta completa (thread nova) sai a cada [`SWEEP`].
 pub fn own_windows() -> Vec<isize> {
     unsafe extern "system" fn threads(h: HWND, lp: LPARAM) -> BOOL {
         unsafe {
@@ -274,7 +317,7 @@ pub fn own_windows() -> Vec<isize> {
     static KNOWN: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
     let mut out = Vec::new();
     let Ok(mut known) = KNOWN.lock() else { return out };
-    if known.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+    if known.as_ref().is_none_or(|(at, _)| at.elapsed() > SWEEP) {
         let mut list: Vec<u32> = Vec::new();
         let _ = unsafe { EnumWindows(Some(threads), LPARAM(&mut list as *mut _ as isize)) };
         *known = Some((Instant::now(), list));
@@ -289,6 +332,44 @@ pub fn own_windows() -> Vec<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Atraso (ms) da próxima foto, para imitar o PC engasgado.
+    pub static SLOW: AtomicU64 = AtomicU64::new(0);
+
+    /// Espera a Lupa ligar (criar a thread e a primeira leitura passam do limite de uma foto).
+    fn warm() {
+        let at = Instant::now();
+        while read(RECT { left: 100, top: 100, right: 200, bottom: 150 }).is_none() {
+            assert!(at.elapsed() < Duration::from_secs(15), "a Lupa não ligou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("Lupa ligada em {} ms", at.elapsed().as_millis());
+    }
+
+    /// Uma leitura que demora não vira defeito, e a seguinte volta a funcionar sozinha.
+    /// `cargo test --release lupa_ -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lupa_demorada_nao_vira_defeito() {
+        let r = RECT { left: 100, top: 100, right: 300, bottom: 200 };
+        warm();
+        SLOW.store(1500, Ordering::SeqCst);
+        let at = Instant::now();
+        assert!(read(r).is_none());
+        assert!(at.elapsed() < Duration::from_millis(700));
+        // Presa: responde na hora, sem empilhar pedidos nem desistir da Lupa.
+        let at = Instant::now();
+        assert!(read(r).is_none() && at.elapsed() < Duration::from_millis(50) && !broken());
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(read(r).is_some() && !broken());
+        // Presa de vez: o vidro muda para o plano de fundo, e volta quando ela responde.
+        SLOW.store(STUCK + 1500, Ordering::SeqCst);
+        assert!(read(r).is_none());
+        std::thread::sleep(Duration::from_millis(STUCK));
+        assert!(broken());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!broken() && read(r).is_some());
+    }
 
     #[test]
     fn area_arredondada_cobre_e_nao_sai_do_monitor() {
@@ -309,7 +390,8 @@ mod tests {
         use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mons: Vec<RECT> = crate::wallpaper::monitors().into_iter().map(|(_, r)| r).collect();
-        let (start, mut n, mut seed) = (Instant::now(), 0u32, 7u32);
+        warm();
+        let (start, mut n, mut seed, mut late) = (Instant::now(), 0u32, 7u32, 0u32);
         let mut next = |to: i32| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as i32 % to.max(1)
@@ -321,7 +403,17 @@ mod tests {
             // Várias seguidas do mesmo tamanho, andando, como o dock no zoom.
             for i in 0..1 + next(6) {
                 let a = RECT { left: l, top: t + i, right: l + w, bottom: (t + i + h).min(m.bottom) };
-                assert_eq!(read(a).expect("sem foto").len() as i32, w * (a.bottom - a.top) * 4);
+                // PC ocupado: pode demorar, mas tem de voltar.
+                let asked = Instant::now();
+                let px = loop {
+                    if let Some(px) = read(a) {
+                        break px;
+                    }
+                    late += 1;
+                    assert!(asked.elapsed() < Duration::from_secs(10) && now() >= NOT_BEFORE.load(Ordering::SeqCst), "sem foto");
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                assert_eq!(px.len() as i32, w * (a.bottom - a.top) * 4);
                 n += 1;
             }
             if n % 7 == 0 {
@@ -329,8 +421,8 @@ mod tests {
             }
         }
         release();
-        println!("{n} fotos, nenhuma errada");
-        assert!(n > 300);
+        println!("{n} fotos, nenhuma errada, {late} esperas");
+        assert!(n > 100);
     }
 
     /// Precisa de uma tela de verdade: a nossa janela aparece na leitura comum e não na da Lupa, em cada
@@ -365,6 +457,7 @@ mod tests {
             px
         };
         let mons: Vec<RECT> = crate::wallpaper::monitors().into_iter().map(|(_, r)| r).collect();
+        warm();
         for area in &mons {
             let spot = RECT { left: area.left + 300, top: area.bottom - 60, right: area.left + 340, bottom: area.bottom - 40 };
             unsafe {
@@ -378,6 +471,7 @@ mod tests {
                 let _ = DeleteObject(b.into());
                 ReleaseDC(Some(h), dc);
                 (0..4).for_each(|_| DwmFlush().unwrap());
+                std::thread::sleep(SWEEP);
                 let (common, ours) = (red(&grab(spot)), red(&read(spot).expect("a Lupa não leu")));
                 // Fora da janela as duas leituras têm de mostrar a mesma tela.
                 let wide = RECT { left: spot.left - 200, right: spot.left - 40, top: spot.top - 40, bottom: spot.bottom };
@@ -400,7 +494,7 @@ mod tests {
             ("nada de novo", 16, None),
         ];
         for (name, every, shot) in kinds {
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::atomic::AtomicBool;
             static ON: AtomicBool = AtomicBool::new(false);
             ON.store(true, Ordering::Release);
             let beat = std::thread::spawn(|| {

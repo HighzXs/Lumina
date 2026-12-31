@@ -377,8 +377,16 @@ impl Inner {
 
     /// Um passo do acompanhamento do fundo. `false` = nada a acompanhar (o timer pode parar).
     fn follow(&self) -> bool {
-        if !self.watch.get() || mode() != Mode::Live {
+        if !self.watch.get() {
             return false;
+        }
+        if mode() != Mode::Live {
+            // Leitura da tela presa: fica de olho, para o vidro voltar assim que ela responder.
+            let wait = mode() == Mode::Still && crate::magnify::broken() && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }.as_bool();
+            if wait {
+                unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, 500, Some(live_tick)) };
+            }
+            return wait;
         }
         let lens = crate::config::liquid_glass();
         if !lens {
@@ -603,8 +611,11 @@ impl Inner {
                 }
             }
             Some(Shot::Same) => self.calm.set(self.calm.get().saturating_add(1)),
-            // A leitura falhou: mostra já o vidro parado, em vez de uma foto que não muda mais.
-            None if crate::magnify::broken() => self.sync(true),
+            // Não saiu foto: a anterior continua. Sem nenhuma (painel abrindo), ou com a leitura presa,
+            // o plano de fundo desfocado até a próxima.
+            None if crate::magnify::broken() || self.own.borrow().shown != Some(Mode::Live) => {
+                self.show_still();
+            }
             _ => {}
         }
         if self.again.replace(false) {
