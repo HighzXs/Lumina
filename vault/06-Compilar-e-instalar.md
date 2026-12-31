@@ -26,5 +26,5 @@ copiar, iniciar de novo. Para sair com seguranca pelo app: menu do dock -> Sair 
   (`texto pt<TAB>english`).
 
 ## Gerar o pacote de instalacao do amigo
-Montar `dist/Lumina/` (exe + `Instalar.bat` + `Desinstalar.bat` + `LEIA-ME.txt` + `config/`) e `Compress-Archive`.
+Compilar com `crt-static`, juntar os arquivos do pacote e compactar.
 Detalhes em [[05-Configuracao-e-arquivos]].

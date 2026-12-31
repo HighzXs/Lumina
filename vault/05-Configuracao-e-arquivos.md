@@ -32,10 +32,10 @@ Papel de parede animado: `wallpaper`, `wallpaper_last`, `wallpaper_dynamic`, `wa
 Geral: `autostart` (grava `HKCU\...\Run\Lumina`), `auto_update`, `pins_imported`, `win_key_launcher`.
 Booleanos: ausente = **ligado** (`flag()`), exceto os que usam `get(...)=="1"` (liquid_glass, taskbar_mode...). Veja `config.rs`.
 
-## Pacote do amigo (instalador)
-`dist/Lumina/`: `lumina.exe`, `Instalar.bat`, `Desinstalar.bat`, `LEIA-ME.txt`, `config/` (animation, anim_custom, settings
-com `autostart=1`, `auto_update=0`, sem `pins_imported`). O `Instalar.bat` copia o exe para `%LOCALAPPDATA%\Programs\Lumina`
-e as configs para `%APPDATA%\Lumina`.
+## Pacote do amigo (teste)
+`Lumina-teste.zip`: `lumina.exe`, `Instalar.bat`, `Desinstalar.bat`, `LEIA-ME.txt`, `LICENSE.txt`, `settings.txt` (`autostart=0`, `auto_update=0`,
+`liquid_glass=1`, `own_blur=1`; so entra se o PC nao tiver config). Instala em `%LOCALAPPDATA%\Programs\Lumina-teste`. O exe tem que ser compilado com
+`RUSTFLAGS='-C target-feature=+crt-static'`: o normal depende da `VCRUNTIME140.dll`, que nem todo PC tem.
 
 ## Aviso "Preciso da sua atencao" (fora do %APPDATA%)
 `~/.claude/lumina_attention/<session_id>` e `~/.codex/lumina_attention/<session_id>`: um arquivo por sessao esperando o
