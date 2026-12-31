@@ -54,6 +54,11 @@ Tres armadilhas, todas achadas em teste:
 - **Nunca encerrar a thread**: depois de encerrada, a Lupa nao funciona em outra. `release` so solta as janelas.
 - A thread precisa bombear mensagens (janela de topo sem bomba prende quem manda mensagem a todas).
 
+Ritmo pelo movimento (`change`, `pace`, 2026-12-31): diferenca invisivel nao refaz nada; mudanca leve (papel de parede
+animado) espaca as fotos ate 10/s; mudanca forte volta a 30/s (60 com a lente). A lista de janelas a ignorar sai so das nossas
+threads (`own_windows`). Foto do dock: 1,95 -> 1,17 ms de CPU. Dock a vista com o fundo parado: 0,8% de um nucleo no total.
+Etapas: `cargo test --release etapas_da_foto -- --ignored --nocapture`.
+
 Falhou: vidro parado por 30 s (`broken`) e nova tentativa; nunca volta a esconder o dock das capturas.
 Testes de tela: `cargo test --release lupa_ -- --ignored --nocapture`.
 

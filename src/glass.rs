@@ -141,10 +141,45 @@ const PACE: Duration = Duration::from_millis(16);
 /// Nos painéis o miolo é fosco e o desenho é maior: metade dos quadros basta.
 const PACE_PANEL: Duration = Duration::from_millis(33);
 const PACE_CALM: Duration = Duration::from_millis(200);
+/// O mais devagar com o fundo mudando de leve.
+const PACE_GENTLE: Duration = Duration::from_millis(100);
 /// Aliviando (`load.rs`) ou com a animação de uma janela na tela: o vidro cede a vez.
 const PACE_TIGHT: Duration = Duration::from_millis(100);
 /// Fotos iguais seguidas para passar ao ritmo parado.
 const CALM_AFTER: u32 = 6;
+
+/// Diferença (0..255) que ninguém vê: a foto que está na tela continua valendo.
+const UNSEEN: u8 = 2;
+/// Acima desta diferença o ponto mudou de verdade.
+const STRONG: u8 = 14;
+
+/// O que mudou de uma foto para outra.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Change {
+    Nothing,
+    /// Pouco, e em quase todo lugar: papel de parede animado.
+    Gentle,
+    Strong,
+}
+
+fn change(old: &[u8], new: &[u8]) -> Change {
+    if old.len() != new.len() {
+        return Change::Strong;
+    }
+    let (mut most, mut strong) = (0u8, 0usize);
+    for (a, b) in old.chunks_exact(4).zip(new.chunks_exact(4)) {
+        let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]));
+        most = most.max(d);
+        strong += (d > STRONG) as usize;
+    }
+    if most <= UNSEEN {
+        Change::Nothing
+    } else if strong * 100 <= new.len() / 4 {
+        Change::Gentle
+    } else {
+        Change::Strong
+    }
+}
 
 /// Todas as fotos saem de uma thread fixa: são muitas por segundo, e criar uma thread às vezes demora
 /// segundos (ver `bg.rs`), com o vidro parado na imagem velha até lá.
@@ -162,8 +197,11 @@ fn on_photo_thread(job: Box<dyn FnOnce() + Send>) {
 
 /// Espera até a próxima foto. `calm` = nada se move atrás; `half` = metade dos quadros basta (painel,
 /// ou vidro sem lente, que é todo borrado); `yielding` = ceder a vez.
-fn pace(calm: bool, half: bool, yielding: bool) -> Duration {
-    let usual = if calm { PACE_CALM } else if half { PACE_PANEL } else { PACE };
+/// `gentle` = quantas fotos seguidas só mudaram de leve (papel de parede animado): o intervalo cresce
+/// até [`PACE_GENTLE`], e volta ao normal na primeira mudança forte.
+fn pace(calm: bool, half: bool, yielding: bool, gentle: u32) -> Duration {
+    let quick = if half { PACE_PANEL } else { PACE };
+    let usual = if calm { PACE_CALM } else { (quick * (gentle + 1)).min(PACE_GENTLE) };
     if yielding { usual.max(PACE_TIGHT) } else { usual }
 }
 
@@ -191,9 +229,10 @@ pub struct Inner {
     frosted: Cell<bool>,
     lens: RefCell<Option<std::sync::Arc<Backdrop>>>,
     frost: RefCell<Option<std::sync::Arc<Backdrop>>>,
-    /// Resumo da última foto (igual = nada mudou atrás) e quantas seguidas vieram iguais.
-    seen: Cell<u64>,
+    /// A última foto usada, e quantas seguidas vieram iguais ou com mudança leve.
+    seen: RefCell<Option<Seen>>,
     calm: Cell<u32>,
+    gentle: Cell<u32>,
     /// Quando sai a próxima foto do acompanhamento.
     due: Cell<Option<Instant>>,
 }
@@ -269,8 +308,9 @@ impl Glass {
                 frosted: Cell::new(false),
                 lens: RefCell::new(None),
                 frost: RefCell::new(None),
-                seen: Cell::new(0),
+                seen: RefCell::new(None),
                 calm: Cell::new(0),
+                gentle: Cell::new(0),
                 due: Cell::new(None),
             });
             GLASSES.with_borrow_mut(|g| {
@@ -356,7 +396,7 @@ impl Inner {
             Some(at) if Instant::now() >= at => self.refresh_live(true),
             Some(_) => {}
             None => {
-                let pace = pace(self.calm.get() >= CALM_AFTER, self.frosted.get() || !lens, crate::load::tight() || crate::minimize::busy());
+                let pace = pace(self.calm.get() >= CALM_AFTER, self.frosted.get() || !lens, crate::load::tight() || crate::minimize::busy(), self.gentle.get());
                 self.due.set(Some(Instant::now() + pace));
                 unsafe {
                     windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), LIVE_TIMER, pace.as_millis() as u32, Some(live_tick));
@@ -521,7 +561,7 @@ impl Inner {
             first: self.own.borrow().shown != Some(Mode::Live),
             frost: lens && self.frosted.get(),
             tight: crate::load::tight(),
-            seen: self.seen.get(),
+            seen: self.seen.borrow().clone(),
         };
         on_photo_thread(Box::new(move || {
             let shot = capture_blur(r, want);
@@ -541,7 +581,8 @@ impl Inner {
         match shot {
             Some(Shot::New(shot)) if mode() == Mode::Live && !self.idle.get() => {
                 self.calm.set(0);
-                self.seen.set(shot.seen);
+                self.gentle.set(if shot.change == Change::Gentle { (self.gentle.get() + 1).min(10) } else { 0 });
+                self.seen.replace(Some(shot.seen.clone()));
                 if !shot.px.is_empty() {
                     self.show_live(&shot);
                 }
@@ -739,8 +780,9 @@ const PAD: i32 = 32;
 /// Foto desfocada do que está atrás de uma janela: BGRA opaco em 1/[`DOWN`], com o canto de cima
 /// à esquerda em (`x`, `y`) da tela.
 struct Capture {
-    /// Resumo do que foi lido (ver [`Shot::Same`]).
-    seen: u64,
+    /// O que foi lido, para comparar com a próxima (ver [`Shot::Same`]).
+    seen: Seen,
+    change: Change,
     /// A mesma área quase nítida, para a lente do Liquid Glass.
     clear: Option<std::sync::Arc<Backdrop>>,
     /// O desfoque comum, para o miolo da lente de um painel.
@@ -751,6 +793,13 @@ struct Capture {
     h: i32,
     x: i32,
     y: i32,
+}
+
+/// Uma foto como veio da tela (já reduzida, antes do desfoque) e o resumo de onde e com que ajustes.
+#[derive(Clone)]
+struct Seen {
+    key: u64,
+    px: std::sync::Arc<Vec<u8>>,
 }
 
 /// O que uma foto tem de trazer.
@@ -765,8 +814,8 @@ struct Want {
     frost: bool,
     /// Aliviando: imagem da lente em 1/4 do tamanho, e não em metade.
     tight: bool,
-    /// Resumo da foto anterior.
-    seen: u64,
+    /// A foto anterior.
+    seen: Option<Seen>,
 }
 
 enum Shot {
@@ -837,12 +886,16 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
         (sx0, sy0, sw, sh, lens, want.tight, strength as i32, (sat * 100.0) as i32, bright as i32).hash(&mut hash);
-        part.hash(&mut hash);
-        let now = hash.finish();
-        // Só o acompanhamento repete fotos do mesmo lugar.
-        if !want.first && now == want.seen {
+        let key = hash.finish();
+        let change = match want.seen.as_ref().filter(|s| s.key == key) {
+            Some(s) => change(&s.px, &part),
+            None => Change::Strong,
+        };
+        // Compara sempre com a que está na tela: mudanças invisíveis somadas acabam aparecendo.
+        if !want.first && change == Change::Nothing {
             return Err(Shot::Same);
         }
+        let now = (Seen { key, px: std::sync::Arc::new(part.clone()) }, change);
         let small = match (want.glass || want.frost, down == DOWN) {
             (false, _) => Default::default(),
             (true, true) => (if lens { part.clone() } else { Vec::new() }, w, h),
@@ -863,7 +916,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
     let full = crate::magnify::read(area)?;
     let part = if down == DOWN { shrink(&full, sw, sh).0 } else { shrink_by::<{ LENS_DOWN as usize }>(&full, sw, sh).0 };
     let got = read(part, area);
-    let (seen, clear, (mut small, bw, bh)) = match got {
+    let ((seen, change), clear, (mut small, bw, bh)) = match got {
         Ok(new) => new,
         Err(same) => return Some(same),
     };
@@ -877,7 +930,7 @@ fn capture_blur(r: RECT, want: Want) -> Option<Shot> {
         soft(px)
     });
     let px = if want.glass { small } else { Vec::new() };
-    Some(Shot::New(Capture { seen, clear, frost, px, w: bw, h: bh, x: sx0, y: sy0 }))
+    Some(Shot::New(Capture { seen, change, clear, frost, px, w: bw, h: bh, x: sx0, y: sy0 }))
 }
 
 /// Média de cada bloco [`DOWN`] x [`DOWN`] de uma imagem BGRA `w` x `h` (saída opaca).
@@ -1028,10 +1081,29 @@ mod tests {
 
     #[test]
     fn vidro_cede_a_vez_no_aperto() {
-        assert_eq!(pace(false, false, false), PACE);
-        assert_eq!(pace(false, true, false), PACE_PANEL);
-        assert_eq!(pace(false, false, true), PACE_TIGHT);
-        assert_eq!(pace(true, false, true), PACE_CALM);
+        assert_eq!(pace(false, false, false, 0), PACE);
+        assert_eq!(pace(false, true, false, 0), PACE_PANEL);
+        assert_eq!(pace(false, false, true, 0), PACE_TIGHT);
+        assert_eq!(pace(true, false, true, 0), PACE_CALM);
+        // Fundo mudando de leve: vai espaçando até o limite.
+        assert_eq!(pace(false, true, false, 1), PACE_PANEL * 2);
+        assert_eq!(pace(false, true, false, 10), PACE_GENTLE);
+        assert_eq!(pace(false, false, false, 10), PACE_GENTLE);
+    }
+
+    #[test]
+    fn tamanho_da_mudanca_atras_do_vidro() {
+        let old = vec![100u8; 400 * 4];
+        let with = |n: usize, by: u8| {
+            let mut v = old.clone();
+            v[..n * 4].fill(100 + by);
+            v
+        };
+        assert_eq!(change(&old, &with(400, 2)), Change::Nothing);
+        assert_eq!(change(&old, &with(400, 9)), Change::Gentle);
+        assert_eq!(change(&old, &with(3, 90)), Change::Gentle);
+        assert_eq!(change(&old, &with(40, 90)), Change::Strong);
+        assert_eq!(change(&old, &old[4..]), Change::Strong);
     }
 
     /// A conta antiga (com divisão), para conferir a nova.
@@ -1140,11 +1212,11 @@ mod tests {
         let dock = RECT { left: 560, top: m.bottom - 80, right: 1360, bottom: m.bottom - 8 };
         for (name, r) in [("painel 400x560", panel), ("dock 800x72", dock)] {
             for (kind, lens, first) in [("fundo mexendo", false, true), ("fundo parado", false, false), ("com lente, mexendo", true, true)] {
-                let mut seen = 0;
+                let mut seen: Option<Seen> = None;
                 let mut shot = |first| {
-                    let want = Want { lens, glass: !lens, first, frost: false, tight: false, seen };
+                    let want = Want { lens, glass: !lens, first, frost: false, tight: false, seen: seen.clone() };
                     if let Some(Shot::New(c)) = capture_blur(r, want) {
-                        seen = c.seen;
+                        seen = Some(c.seen);
                     }
                 };
                 shot(true);
@@ -1160,6 +1232,45 @@ mod tests {
                 let (used, all) = (cpu() - c, at.elapsed().as_secs_f64() * 1000.0);
                 println!("{name}, {kind}: {:.2} ms de CPU por foto, {:.2} ms de espera; {:.1}% de um núcleo no ritmo de {:.0} fotos/s", used / N as f64, busy.as_secs_f64() * 1000.0 / N as f64, used / all * 100.0, N as f64 * 1000.0 / all);
             }
+        }
+        crate::magnify::release();
+    }
+
+    /// Onde vai a CPU de uma foto do dock, etapa por etapa (processo inteiro).
+    /// `cargo test --release etapas_da_foto -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn etapas_da_foto() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let cpu = || {
+            let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let _ = unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+            [k, u].map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0)
+        };
+        let m = crate::screen::monitor_of(RECT { left: 10, top: 10, right: 20, bottom: 20 });
+        let area = |w: i32, h: i32| RECT { left: m.left + 528, top: m.bottom - h, right: m.left + 528 + w, bottom: m.bottom };
+        let dock = RECT { left: m.left + 560, top: m.bottom - 80, right: m.left + 1360, bottom: m.bottom - 8 };
+        let steps: [(&str, Box<dyn Fn()>); 6] = [
+            ("lista de janelas", Box::new(|| drop(crate::magnify::own_windows()))),
+            ("Lupa 896x192", Box::new(move || drop(crate::magnify::read(area(896, 192))))),
+            ("Lupa 896x128", Box::new(move || drop(crate::magnify::read(area(896, 128))))),
+            ("Lupa 896x64", Box::new(move || drop(crate::magnify::read(area(896, 64))))),
+            ("Lupa 128x64", Box::new(move || drop(crate::magnify::read(area(128, 64))))),
+            ("foto inteira do dock", Box::new(move || drop(capture_blur(dock, Want { lens: false, glass: true, first: true, frost: false, tight: false, seen: None })))),
+        ];
+        for (name, step) in steps {
+            step();
+            let c = cpu();
+            for _ in 0..150 {
+                let one = Instant::now();
+                step();
+                std::thread::sleep(Duration::from_millis(33).saturating_sub(one.elapsed()));
+            }
+            let d = cpu();
+            println!("{name}: {:.2} ms (sistema {:.2}, nosso {:.2})", (d[0] + d[1] - c[0] - c[1]) / 150.0, (d[0] - c[0]) / 150.0, (d[1] - c[1]) / 150.0);
         }
         crate::magnify::release();
     }

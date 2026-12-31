@@ -23,7 +23,7 @@ use windows::Win32::UI::Magnification::{
     WC_MAGNIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW, GetWindowThreadProcessId, IsWindowVisible, MSG,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows, EnumWindows, GetMessageW, GetWindowThreadProcessId, IsWindowVisible, MSG,
     PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_QUIT,
     WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -151,7 +151,7 @@ struct Lens {
 /// Tamanhos guardados ao mesmo tempo (dock parado, dock com zoom, painel, dica).
 const LENSES: usize = 5;
 /// Tamanhos arredondados para cima nestes passos, para poucas janelas servirem a todos.
-const STEP: (i32, i32) = (128, 64);
+const STEP: (i32, i32) = (128, 32);
 
 impl Lens {
     unsafe fn new(host: HWND, size: (i32, i32)) -> Option<Lens> {
@@ -249,20 +249,39 @@ unsafe fn shoot(host: HWND, lenses: &mut Vec<Lens>, area: RECT) -> Option<Vec<u8
     }
 }
 
-/// Janelas visíveis deste processo.
-fn own_windows() -> Vec<isize> {
-    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+/// Janelas visíveis deste processo. Perguntar a todas as janelas do PC a cada foto era um sexto do gasto:
+/// aqui só se olha as threads da Lumina que têm janela, e a volta completa (thread nova) sai a cada segundo.
+pub fn own_windows() -> Vec<isize> {
+    unsafe extern "system" fn threads(h: HWND, lp: LPARAM) -> BOOL {
         unsafe {
             let mut pid = 0;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid == std::process::id() && IsWindowVisible(h).as_bool() {
+            let tid = GetWindowThreadProcessId(h, Some(&mut pid));
+            let list = &mut *(lp.0 as *mut Vec<u32>);
+            if pid == std::process::id() && !list.contains(&tid) {
+                list.push(tid);
+            }
+        }
+        BOOL(1)
+    }
+    unsafe extern "system" fn visible(h: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
                 (*(lp.0 as *mut Vec<isize>)).push(h.0 as isize);
             }
         }
         BOOL(1)
     }
+    static KNOWN: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
     let mut out = Vec::new();
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    let Ok(mut known) = KNOWN.lock() else { return out };
+    if known.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+        let mut list: Vec<u32> = Vec::new();
+        let _ = unsafe { EnumWindows(Some(threads), LPARAM(&mut list as *mut _ as isize)) };
+        *known = Some((Instant::now(), list));
+    }
+    for tid in known.iter().flat_map(|(_, list)| list) {
+        let _ = unsafe { EnumThreadWindows(*tid, Some(visible), LPARAM(&mut out as *mut _ as isize)) };
+    }
     out.sort_unstable();
     out
 }
