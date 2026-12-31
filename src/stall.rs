@@ -393,6 +393,147 @@ mod tests {
         }
     }
 
+    /// Quadros atrasados com o processador cheio, por prioridade da thread do dock. Enche o PC por
+    /// uns 45 s: `CARGA=ps` abre PowerShells sem parar, o padrão são contas em todos os núcleos.
+    #[test]
+    #[ignore]
+    fn quadros_com_o_pc_cheio() {
+        use crate::render::{Metrics, Theme, draw, layout};
+        use std::sync::Arc;
+        use windows::Win32::System::Threading::*;
+        let m = Metrics::new(1.0);
+        let theme = Theme::new(false, None);
+        let apps: Vec<crate::apps::App> = (0..11)
+            .map(|i| {
+                let mut icon = tiny_skia::Pixmap::new(69, 69).unwrap();
+                icon.fill(tiny_skia::Color::from_rgba8(i * 20, 90, 160, 200));
+                crate::apps::App { source: String::new(), key: String::new(), pinned: true, icon: Some(icon), windows: Vec::new(), sep_after: false }
+            })
+            .collect();
+        let refs: Vec<_> = apps.iter().collect();
+        let mut pm = tiny_skia::Pixmap::new(1000, m.window_height() as u32).unwrap();
+        let mut measure = |name: &str| {
+            let (mut gaps, mut works) = (Vec::new(), Vec::new());
+            crate::minimize::wait_frame();
+            let (t0, mut last) = (Instant::now(), Instant::now());
+            while t0.elapsed().as_secs_f32() < 4.0 {
+                let t = Instant::now();
+                let slots = layout(refs.len(), &[8], 1000.0, &m, 250.0 + (gaps.len() % 100) as f32 * 4.0, 1.0);
+                draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None);
+                works.push(t.elapsed().as_secs_f32() * 1000.0);
+                crate::minimize::wait_frame();
+                gaps.push(last.elapsed().as_secs_f32() * 1000.0);
+                last = Instant::now();
+            }
+            let late = gaps.iter().filter(|g| **g > 25.0).count();
+            works.sort_by(f32::total_cmp);
+            println!(
+                "{name}: {} quadros, {late} atrasados, pior {:.0} ms; desenho médio {:.1}, pior {:.1} ms",
+                gaps.len(), gaps.iter().copied().fold(0.0, f32::max), works[works.len() / 2], works[works.len() - 1]
+            );
+        };
+        measure("PC livre");
+        let stop = Arc::new(AtomicBool::new(false));
+        let ps = std::env::var("CARGA").is_ok_and(|v| v == "ps");
+        let burn: Vec<_> = (0..std::thread::available_parallelism().unwrap().get())
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if ps {
+                            let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "1..20000 | % { $_ * 2 } | Out-Null"]).status();
+                        } else {
+                            std::hint::black_box((0..200_000u64).fold(0, |a, b| a ^ b.wrapping_mul(a | 1)));
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        unsafe {
+            let me = GetCurrentThread();
+            for _ in 0..2 {
+                for (name, p) in [("normal", THREAD_PRIORITY_NORMAL), ("acima (hoje)", THREAD_PRIORITY_ABOVE_NORMAL), ("alta", THREAD_PRIORITY_HIGHEST), ("crítica", THREAD_PRIORITY_TIME_CRITICAL)] {
+                    SetThreadPriority(me, p).unwrap();
+                    measure(name);
+                }
+                SetThreadPriority(me, THREAD_PRIORITY_ABOVE_NORMAL).unwrap();
+                let mut task = 0;
+                let h = AvSetMmThreadCharacteristicsW(windows::core::w!("Games"), &mut task).unwrap();
+                measure("multimídia");
+                AvRevertMmThreadCharacteristics(h).unwrap();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        burn.into_iter().for_each(|b| b.join().unwrap());
+    }
+
+    /// Onde some o tempo entre dois quadros enquanto `CARGA_N` (4) PowerShells abrem e fecham: esperar
+    /// a tela, receber os avisos de janela ou o que o dock faz com eles.
+    #[test]
+    #[ignore]
+    fn avisos_de_janela_com_o_pc_cheio() {
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        use windows::Win32::System::Threading::*;
+        use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        thread_local! { static SEEN: RefCell<(u32, u32)> = const { RefCell::new((0, 0)) }; }
+        unsafe extern "system" fn seen(_: HWINEVENTHOOK, ev: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+            SEEN.with_borrow_mut(|s| {
+                s.0 += 1;
+                s.1 += (ev == EVENT_SYSTEM_FOREGROUND) as u32;
+            });
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let n = std::env::var("CARGA_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let burn: Vec<_> = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "1..20000 | % { $_ * 2 } | Out-Null"]).status();
+                    }
+                })
+            })
+            .collect();
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL).unwrap();
+            let mut msg = MSG::default();
+            for hooks in [false, true] {
+                if hooks {
+                    for (a, b) in [(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED), (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE)] {
+                        let _ = SetWinEventHook(a, b, None, Some(seen), 0, 0, WINEVENT_OUTOFCONTEXT);
+                    }
+                }
+                let mut parts = [("receber avisos", Vec::new()), ("procurar janelas", Vec::new()), ("janela sob a barra", Vec::new()), ("teclado", Vec::new()), ("esperar a tela", Vec::new())];
+                let (t0, mut i) = (Instant::now(), 0);
+                while t0.elapsed().as_secs_f32() < 8.0 {
+                    let mut time = |k: usize, f: &mut dyn FnMut()| {
+                        let t = Instant::now();
+                        f();
+                        parts[k].1.push(t.elapsed().as_secs_f32() * 1000.0);
+                    };
+                    time(0, &mut || while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&msg); });
+                    i += 1;
+                    if i % 20 == 0 {
+                        time(1, &mut || { crate::apps::refresh(&mut Vec::new(), 48); });
+                        time(2, &mut || drop(crate::tint::below(windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 30 })));
+                        time(3, &mut || { crate::keyboard::current(); });
+                    }
+                    time(4, &mut crate::minimize::wait_frame);
+                }
+                println!("ganchos {hooks}: avisos {:?}", SEEN.with_borrow(|s| *s));
+                for (name, mut v) in parts {
+                    v.sort_by(f32::total_cmp);
+                    println!("  {name}: meio {:.1}, 99% {:.1}, pior {:.1} ms; acima de 17 ms: {}", v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1], v.iter().filter(|x| **x > 17.5).count());
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        burn.into_iter().for_each(|b| b.join().unwrap());
+    }
+
     #[test]
     fn diz_a_etapa_mais_demorada() {
         let mut s = Steps::NONE;

@@ -231,8 +231,19 @@ pub fn process_cuts(c: Cuts) {
             size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         );
     }
+    dock_priority();
     if c.ram {
         trim();
+    }
+}
+
+/// Prioridade da thread que chama (a do dock). Quase sempre ela só espera; na hora de responder,
+/// passa à frente de quem está ocupando o processador. Com um jogo na tela, nunca além de um degrau.
+pub fn dock_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    let first = crate::config::dock_first() && !active();
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), if first { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL });
     }
 }
 

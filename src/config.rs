@@ -75,6 +75,15 @@ pub fn set_relief(on: bool) {
     set_flag("relief", on);
 }
 
+/// A animação do dock passa na frente dos outros programas e a barra do topo espera por ela. Padrão: ligado.
+pub fn dock_first() -> bool {
+    flag("dock_first")
+}
+
+pub fn set_dock_first(on: bool) {
+    set_flag("dock_first", on);
+}
+
 /// Mouse parado no wallpaper esconde o dock, a barra e os ícones da área de trabalho (`rest.rs`). Padrão: ligado.
 pub fn wallpaper_rest() -> bool {
     flag("wallpaper_rest")

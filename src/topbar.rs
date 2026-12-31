@@ -2012,9 +2012,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER => {
                 match wp.0 {
                     TIMER_CLOCK => update_clock(),
-                    // Animação de janela na tela: o que é periódico espera o próximo tique (cada
+                    // Animação de janela ou do dock na tela: o que é periódico espera o próximo tique (cada
                     // um custa milissegundos que faltariam ao quadro).
-                    TIMER_STATS | TIMER_USAGE | TIMER_KEYBOARD | TIMER_MUSIC | TIMER_SCREEN if crate::minimize::busy() => {}
+                    TIMER_STATS | TIMER_USAGE | TIMER_KEYBOARD | TIMER_MUSIC | TIMER_SCREEN if crate::minimize::busy() || crate::dock_first() => {}
                     TIMER_STATS => {
                         stall::step("CPU e memória");
                         update_stats();
@@ -2044,8 +2044,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = KillTimer(Some(hwnd), TIMER_REBUILD);
                         rebuild();
                     }
-                    // Com a animação de minimizar na tela, espera ela acabar (ler a cor custa quadros).
-                    TIMER_TINT | TIMER_TINT_EVENT if crate::minimize::busy() => {}
+                    // Com uma animação na tela, espera ela acabar (ler a cor custa quadros).
+                    TIMER_TINT | TIMER_TINT_EVENT if crate::minimize::busy() || crate::dock_first() => {}
                     TIMER_TINT => {
                         with_bar(hwnd, |b| b.update_tint());
                     }
@@ -2454,7 +2454,7 @@ unsafe extern "system" fn on_window_event(
         return;
     }
     for_bars(|b| {
-        if event == EVENT_SYSTEM_FOREGROUND {
+        if event == EVENT_SYSTEM_FOREGROUND && !crate::dock_first() {
             // Troca de app: pinta já (com a cor do banco não precisa ler a tela).
             b.update_tint();
         }

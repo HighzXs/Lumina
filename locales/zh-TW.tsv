@@ -209,6 +209,8 @@ Um desenho novo a cada 4 horas. Para quando uma janela cobre a tela.	每 4 小�
 Admin	系統管理員
 Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos	靜態玻璃、無動態模糊，最高每秒 60 格：耗用大幅降低
 Modo jogo	遊戲模式
+Prioridade para a dock	Dock 優先
+Com o PC cheio, a animação da dock passa na frente e a barra do topo espera ela acabar	電腦忙碌時，Dock 動畫優先執行，頂部列會等它結束
 Aliviar com programa pesado	遇到高負載程式時減輕負擔
 Baixa a resolução do vidro enquanto um programa puxa a placa de vídeo ou o processador	當程式大量使用 GPU 或 CPU 時，降低玻璃效果的解析度
 Com um jogo na tela, o dock solta ganchos, leituras de tela e desfoque e devolve memória	遊戲畫面開啟時，Dock 會停用掛鉤、螢幕讀取與模糊效果，並釋放記憶體

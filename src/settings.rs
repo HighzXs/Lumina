@@ -111,6 +111,7 @@ enum Opt {
     AnimLight,
     GameMode,
     Relief,
+    DockFirst,
     Rest,
     Clock24,
     ClockSeconds,
@@ -604,6 +605,10 @@ fn toggle(o: Opt) {
         }
         Opt::GameMode => config::set_game_mode(!config::game_mode()),
         Opt::Relief => config::set_relief(!config::relief()),
+        Opt::DockFirst => {
+            config::set_dock_first(!config::dock_first());
+            crate::gamemode::dock_priority();
+        }
         Opt::Rest => config::set_wallpaper_rest(!config::wallpaper_rest()),
         Opt::Downloads => {
             config::set_show_downloads(!config::show_downloads());
@@ -1047,6 +1052,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Aliviar com programa pesado",
                     "Baixa a resolução do vidro enquanto um programa puxa a placa de vídeo ou o processador",
                     config::relief(),
+                ),
+                Row::ToggleSub(
+                    Opt::DockFirst,
+                    "Prioridade para a dock",
+                    "Com o PC cheio, a animação da dock passa na frente e a barra do topo espera ela acabar",
+                    config::dock_first(),
                 ),
             ]),
             Block::Label("Sobre"),
@@ -2450,7 +2461,7 @@ mod tests {
             assert_eq!(backs, config::Back::ALL.len() - 1);
         });
         // Aba Ícones (todos e um app só) e Animações.
-        for (name, page, app) in [("icones", ICON_PAGE, None), ("icones_app", ICON_PAGE, Some("notepad.exe")), ("animacoes", ANIM_PAGE, None)] {
+        for (name, page, app) in [("icones", ICON_PAGE, None), ("icones_app", ICON_PAGE, Some("notepad.exe")), ("animacoes", ANIM_PAGE, None), ("geral", BAR_PAGE + 1, None)] {
             run(Act::Page(page));
             edit().target = app.unwrap_or(style::ALL).to_string();
             edit().draft = app.map(|_| style::Recipe { glyph: Some(0xE82D), ..style::PRESETS[1].1.clone() });
@@ -2472,6 +2483,13 @@ mod tests {
                     std::fs::write(format!("target/config_{name}{part}.bgra"), px).unwrap();
                 });
             }
+        }
+        // A prioridade liga e desliga pela janela.
+        assert!(with_win(|w| w.zones.iter().any(|z| z.act == Act::Toggle(Opt::DockFirst))).unwrap());
+        let level = || unsafe { windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread()) };
+        for _ in 0..2 {
+            run(Act::Toggle(Opt::DockFirst));
+            assert_eq!(level(), if config::dock_first() { 2 } else { 1 });
         }
         unsafe {
             let _ = DestroyWindow(hwnd());

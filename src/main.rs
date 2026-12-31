@@ -1317,6 +1317,11 @@ fn docks_animating() -> bool {
     DOCKS.with_borrow(|docks| docks.iter().any(|dock| dock.animating))
 }
 
+/// O dock está animando e a opção manda o resto esperar. Dentro de um trabalho do dock também vale.
+fn dock_first() -> bool {
+    config::dock_first() && DOCKS.with(|d| d.try_borrow().map_or(true, |docks| docks.iter().any(|dock| dock.animating)))
+}
+
 fn step_docks() {
     with_docks(|dock| {
         if dock.animating {
@@ -1581,6 +1586,7 @@ unsafe extern "system" fn on_foreground(
     _: u32,
 ) {
     // Minimizar e restaurar também passam por aqui, e não mudam quem está em foco.
+    let at = stall::begin(event);
     if event == EVENT_SYSTEM_FOREGROUND {
         winkey::foreground(hwnd);
     }
@@ -1593,12 +1599,18 @@ unsafe extern "system" fn on_foreground(
         if hwnd == d.hwnd || hwnd == d.glass {
             return;
         }
-        // Janela ainda não listada (acabou de abrir): atualiza os apps antes.
+        // Janela ainda não listada (acabou de abrir): a lista nova vem de outra thread. Procurar aqui
+        // parava a animação a cada janela, e um programa que abre consoles sem parar troca o foco 10
+        // vezes por segundo.
         if !hwnd.is_invalid() && !d.apps.iter().any(|a| a.windows.contains(&hwnd)) {
-            d.refresh();
+            apps::ask_scan();
         }
-        d.redraw();
+        // Animando, o próximo quadro já mostra a troca.
+        if !d.animating {
+            d.redraw();
+        }
     });
+    stall::end(at, event, 0, Some(hwnd));
 }
 
 /// Janela apareceu, sumiu, mexeu, mudou de título ou foi escondida pelo DWM: marca como velhos
@@ -2301,12 +2313,7 @@ fn main() -> windows::core::Result<()> {
         watch_windows(true);
         stall::start();
         load::start();
-        // A thread das janelas quase sempre só espera; na hora de responder, passa à frente de quem
-        // está ocupando o processador.
-        {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        }
+        gamemode::dock_priority();
 
         // Parado: espera mensagens. Animando: um quadro por atualização da tela (DwmFlush
         // espera o próximo quadro do compositor), na taxa do monitor (60, 120, 144 Hz...).

@@ -120,3 +120,13 @@ Descartado: soltar a RAM (`slim.rs`) so soma 0,3 ms ao primeiro desenho (`primei
 Achado pelo medidor: (1) WM_MOUSEMOVE com o zoom assentado redesenhava tudo a cada evento (7-10 ms) sem mudar nada: tirado; (2) com fundo
 de vidro, a janela dele encolhia a cada pausa do mouse e crescia de novo (o dono notou: sem fundo ficava fluido): agora so encolhe quando o
 zoom acaba (`update_glass`). O registro diz o fundo em uso (`fundo Live/Still/Dwm/Solid`).
+
+## Dock travando com o PC cheio (2026-12-31)
+O fundo nao explicava: a cor lisa ja estava ligada. Prioridade tambem nao: um degrau acima do normal (o de sempre) ja desenha sem atraso com o
+processador em 100% (`quadros_com_o_pc_cheio`: normal 85 a 93 atrasados em 4 s, um degrau acima 0). No mesmo momento, a dock instalada
+teve esperas de ate 169 ms com so 5 ms de trabalho anotado: o tempo sumia dentro do `PeekMessageW`, onde rodam os avisos de janela.
+Quem abre consoles sem parar (PowerShell em laco) troca o foco umas 10 vezes por segundo (`avisos_de_janela_com_o_pc_cheio`), e cada
+troca procurava janelas (ate 7 ms), redesenhava o dock e relia a cor da barra (ate 5 ms) no meio do zoom.
+Agora `on_foreground` pede a lista a outra thread (`apps::ask_scan`), nao redesenha com o dock animando e aparece no registro.
+Opcao `dock_first` (Geral > Prioridade para a dock): dock dois degraus acima do normal (um so com jogo na tela) e a barra do topo espera a animacao.
+Falta confirmar na dock instalada; os 169 ms inteiros nao foram reproduzidos em teste. `quadros_na_tela` conta os quadros que chegam a tela.
