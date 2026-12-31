@@ -473,6 +473,15 @@ pub fn capture(hwnd: HWND) {
     }
 }
 
+/// [`cover`] e espera a foto chegar à tela: para quem vai minimizar a janela logo em seguida. Sem a
+/// espera, a janela some no mesmo quadro e a foto só entra no próximo.
+pub fn cover_now(hwnd: HWND) {
+    cover(hwnd);
+    if unsafe { IsWindowVisible(overlay()) }.as_bool() {
+        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+    }
+}
+
 /// Põe a foto pronta por cima da janela, que ainda está lá: quando ela sumir, nada muda na tela.
 fn cover(hwnd: HWND) {
     if !on() || !block_on() || busy() || unsafe { IsIconic(hwnd) }.as_bool() {
@@ -974,9 +983,13 @@ unsafe fn anim_msg(msg: &MSG, cur: &mut Option<Job>, ui: &mut Option<(Job, u32)>
             // Quadro 0 na tela, acima do dock (por baixo, o vidro desfocaria a janela).
             job.present();
             let _ = SetWindowPos(layer, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            // A foto que o dock pôs na tela na hora (minimizar sem animação pronta) sai.
+            // A foto que o dock pôs na tela sai só depois de o quadro 0 estar visível, e por aqui: o
+            // esconder da janela dele é assíncrono e chegaria um quadro antes ou depois.
             let ov = overlay();
             if IsWindowVisible(ov).as_bool() {
+                wait_frame();
+                let clear = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 0, AlphaFormat: AC_SRC_ALPHA as u8 };
+                let _ = UpdateLayeredWindow(ov, None, None, None, None, None, COLORREF(0), Some(&clear), ULW_ALPHA);
                 let _ = ShowWindowAsync(ov, SW_HIDE);
             }
             job.begin();
@@ -1673,6 +1686,12 @@ mod pool {
                 .map(|_| {
                     let (tx, rx) = channel::<Task>();
                     std::thread::spawn(move || {
+                        // Como a thread da animação, que espera por estas: com o PC cheio, em prioridade
+                        // comum elas atrasavam os primeiros quadros em até 50 ms.
+                        unsafe {
+                            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                        }
                         for t in rx {
                             let _done = Done(t.left.clone());
                             unsafe { (*t.f)(t.part) };
@@ -2289,6 +2308,101 @@ unsafe fn menu_open(hwnd: HWND) {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    /// Filma uma janela nossa minimizando: nada pode sumir e voltar. `target/prova/ap` como APPDATA.
+    #[test]
+    #[ignore]
+    fn minimizar_nao_pisca() {
+        use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateSolidBrush, GetDC, GetPixel, ReleaseDC};
+        let _ = COLOR_WINDOW;
+        crate::animcfg::set_who(crate::animcfg::Who::Windows);
+        init();
+        crate::animcfg::set_who(crate::animcfg::Who::Lumina);
+        let pump = |ms: u64| unsafe {
+            let t = Instant::now();
+            let mut msg = MSG::default();
+            while t.elapsed().as_millis() < ms as u128 {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let rect = RECT { left: 60, top: 80, right: 360, bottom: 300 };
+        let win = unsafe {
+            let module = GetModuleHandleW(None).unwrap();
+            let wc = WNDCLASSW { lpfnWndProc: Some(anim_proc), hInstance: module.into(), lpszClassName: w!("LuminaPisca"), hbrBackground: CreateSolidBrush(COLORREF(0x00FF00FF)), ..Default::default() };
+            RegisterClassW(&wc);
+            CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("LuminaPisca"), w!(""), WS_POPUP, rect.left, rect.top, 300, 220, None, None, Some(module.into()), None).unwrap()
+        };
+        // Quantas vezes o meio da janela deixou de ser rosa e voltou (o bloco encolhe para longe dele).
+        let film = |hide: &dyn Fn()| {
+            unsafe {
+                let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
+            }
+            pump(250);
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = stop.clone();
+            let cam = std::thread::spawn(move || {
+                let mut seen: Vec<(bool, f32)> = Vec::new();
+                let t = Instant::now();
+                unsafe {
+                    let dc = GetDC(None);
+                    while !s.load(Ordering::Relaxed) {
+                        let c = GetPixel(dc, 80, 100).0;
+                        let pink = c & 0xFF > 180 && (c >> 16) & 0xFF > 180 && (c >> 8) & 0xFF < 80;
+                        if seen.last().is_none_or(|l| l.0 != pink) {
+                            seen.push((pink, t.elapsed().as_secs_f32() * 1000.0));
+                        }
+                    }
+                    ReleaseDC(None, dc);
+                }
+                seen
+            });
+            pump(40);
+            hide();
+            pump(500);
+            stop.store(true, Ordering::Relaxed);
+            cam.join().unwrap()
+        };
+        let take = || PENDING.with(|p| p.borrow_mut().take());
+        let shot = || {
+            let px = vec![0xFFFF_00FFu32; 300 * 220];
+            PENDING.with(|p| *p.borrow_mut() = build(Shot { hwnd: win, w: 300, h: 220, px, rect }, fallback_target()).map(Pending::Ready));
+        };
+        let blinks = |seen: &[(bool, f32)]| seen.iter().skip(1).filter(|s| s.0).count();
+        let (mut old, mut new) = (0, 0);
+        for _ in 0..4 {
+            old += blinks(&film(&|| {
+                shot();
+                let _ = unsafe { ShowWindow(win, SW_HIDE) };
+                // O aviso do Windows chega 15 a 31 ms depois.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if let Some(p) = take() {
+                    start(p, false);
+                }
+            }));
+            let seen = film(&|| {
+                shot();
+                cover_now(win);
+                assert!(unsafe { IsWindowVisible(overlay()) }.as_bool(), "a foto cobre antes");
+                let _ = unsafe { ShowWindow(win, SW_HIDE) };
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if let Some(p) = take() {
+                    start(p, true);
+                }
+            });
+            assert!(seen.first().is_some_and(|s| s.0) && seen.last().is_some_and(|s| !s.0), "filmou a janela e ela saiu: {seen:?}");
+            new += blinks(&seen);
+        }
+        shutdown();
+        unsafe {
+            let _ = DestroyWindow(win);
+        }
+        println!("piscou: antes {old} de 4, agora {new} de 4");
+        assert_eq!(new, 0);
+    }
+
 
     #[test]
     fn botoes_do_proprio_app_ficam_no_canto() {

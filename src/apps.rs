@@ -901,7 +901,9 @@ pub fn activate(source: &str, windows: &[HWND]) {
         let focused = if IsIconic(fg).as_bool() { None } else { windows.iter().position(|&h| h == fg) };
         match focused {
             Some(_) if windows.len() == 1 => {
-                crate::minimize::capture(fg); // foto antes de sumir (animação até o ícone)
+                // Foto antes de sumir (animação até o ícone), já por cima da janela.
+                crate::minimize::capture(fg);
+                crate::minimize::cover_now(fg);
                 let _ = ShowWindow(fg, SW_MINIMIZE);
                 // App rodando como administrador: o UIPI nega o ShowWindow, mas deixa passar
                 // o WM_SYSCOMMAND, e a própria janela se minimiza.

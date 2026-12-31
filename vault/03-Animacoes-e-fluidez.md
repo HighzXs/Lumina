@@ -79,3 +79,6 @@ A janela some no quadro em que minimiza, mas o aviso chega depois e o dock ainda
 antes de por a foto na tela: vao vazio. Agora: (1) ao soltar o "_" com certeza, a foto ja cobre a janela (`WM_COVER`, some em 350 ms se
 nao minimizar); (2) no aviso, a foto vai antes do destino; (3) app que desenha os proprios botoes (Discord) e fotografado no clique, em
 vez de usar a foto velha do foco. O registro diz `minimizar: aviso em N ms, preparo em N ms`.
+No clique do icone do dock (`apps::activate`) a foto tambem cobre antes: `cover_now` espera o quadro chegar a tela e so depois minimiza.
+O teste `minimizar_nao_pisca` (ignorado, abre um quadrado rosa por 7 s) filma: 4 de 4 antes, 0 de 4 depois. As threads que desenham o
+bloco subiram de prioridade: com o PC a 97%, os primeiros quadros levavam ate 50 ms.
