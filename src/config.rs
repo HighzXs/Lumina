@@ -338,6 +338,48 @@ pub fn set_own_blur(on: bool) {
     set_flag("own_blur", on);
 }
 
+/// Fundo de cor lisa, sem desfoque nenhum; desligado por padrão. Vale mais que o desfoque próprio.
+pub fn solid_glass() -> bool {
+    get("solid_glass").is_some_and(|v| v == "1")
+}
+
+pub fn set_solid_glass(on: bool) {
+    set_flag("solid_glass", on);
+}
+
+/// O fundo escolhido nas Configurações.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Back {
+    /// O que está atrás, desfocado ao vivo.
+    Live,
+    /// Sem leitura da tela: o desfoque do Windows ou, com a transparência dele desligada, o papel de parede.
+    Calm,
+    /// Uma cor só.
+    Solid,
+}
+
+impl Back {
+    pub const ALL: [Back; 3] = [Back::Live, Back::Calm, Back::Solid];
+}
+
+pub fn back() -> Back {
+    if solid_glass() {
+        Back::Solid
+    } else if own_blur().unwrap_or(!light_anim()) {
+        Back::Live
+    } else {
+        Back::Calm
+    }
+}
+
+pub fn set_back(b: Back) {
+    set_solid_glass(b == Back::Solid);
+    // Na cor lisa o desfoque de antes fica guardado.
+    if b != Back::Solid {
+        set_own_blur(b == Back::Live);
+    }
+}
+
 /// Barra superior (menus, relógio, bandeja, módulos). Padrão: ligada.
 pub fn topbar_enabled() -> bool {
     flag("topbar_enabled")

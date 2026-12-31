@@ -252,8 +252,6 @@ Rosa	Pink
 Verde	Green
 Vermelho	Red
 Liquid Glass (beta)	Liquid Glass (beta)
-Desfoque próprio (beta)	Own blur (beta)
-Desfoca ao vivo o que está atrás, sem depender dos efeitos de transparência do Windows	Blurs what is behind, live, without needing the Windows transparency effects
 Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos	Static glass, no motion blur and up to 60 frames per second: uses far less
 Modo jogo	Game mode
 Aliviar com programa pesado	Ease off for heavy programs
@@ -270,3 +268,9 @@ Escolha o novo ícone	Choose the new icon
 Imagens	Images
 Não consegui abrir essa imagem. Tente um PNG ou ICO.	Could not open that image. Try a PNG or ICO.
 Não consegui salvar o ícone.	Could not save the icon.
+Fundo	Background
+Atrás do vidro	Behind the glass
+Ao vivo	Live
+Do Windows	From Windows
+Papel de parede	Wallpaper
+Cor lisa	Solid color

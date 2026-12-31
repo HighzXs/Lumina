@@ -208,7 +208,6 @@ Aurora	極光
 Seda	絲綢
 Um desenho novo a cada 4 horas. Para quando uma janela cobre a tela.	每 4 小時換一個新圖案。視窗覆蓋螢幕時暫停。
 Admin	系統管理員
-Desfoca ao vivo o que está atrás, sem depender dos efeitos de transparência do Windows	即時模糊後方內容，無需啟用 Windows 透明效果
 Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos	靜態玻璃、無動態模糊，最高每秒 60 格：耗用大幅降低
 Modo jogo	遊戲模式
 Aliviar com programa pesado	遇到高負載程式時減輕負擔
@@ -226,3 +225,9 @@ Escolha o novo ícone	選擇新圖示
 Imagens	圖片
 Não consegui abrir essa imagem. Tente um PNG ou ICO.	無法開啟此圖片。請嘗試 PNG 或 ICO。
 Não consegui salvar o ícone.	無法儲存圖示。
+Fundo	背景
+Atrás do vidro	玻璃後方
+Ao vivo	即時
+Do Windows	Windows 模糊
+Papel de parede	桌布
+Cor lisa	純色

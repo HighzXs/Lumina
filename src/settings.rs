@@ -79,7 +79,6 @@ enum Opt {
     Trash,
     TaskbarMode,
     LiquidGlass,
-    OwnBlur,
     GlassBlur,
     GlassSat,
     GlassBright,
@@ -114,6 +113,7 @@ enum Act {
     /// Trilho do controle deslizante: x inicial e final.
     Slider(Opt, f32, f32),
     Effect(Effect),
+    Back(config::Back),
     Link,
     /// Procurar / instalar atualização, ou abrir a página do release se falhou.
     Update,
@@ -150,6 +150,8 @@ enum Row {
     Slider(Opt, &'static str, f32, String, bool),
     /// Gênio/Escala; habilitado.
     Effect(bool),
+    /// O que aparece no fundo do dock e dos painéis.
+    Back,
     Info(&'static str, String),
     Link(&'static str, &'static str),
     /// Botão numa linha: texto, texto do botão e o que faz.
@@ -420,11 +422,6 @@ fn toggle(o: Opt) {
             config::set_show_trash(!config::show_trash());
             crate::apply_settings(false);
         }
-        Opt::OwnBlur => {
-            config::set_own_blur(!config::own_blur().unwrap_or(!config::light_anim()));
-            crate::apply_settings(false);
-            crate::topbar::settings_changed();
-        }
         Opt::TaskbarMode => crate::set_taskbar_mode(!config::taskbar_mode()),
         Opt::LiquidGlass => {
             config::set_liquid_glass(!config::liquid_glass());
@@ -505,6 +502,11 @@ fn run(act: Act) {
             });
         }
         Act::Toggle(o) => toggle(o),
+        Act::Back(b) => {
+            config::set_back(b);
+            crate::apply_settings(false);
+            crate::topbar::settings_changed();
+        }
         Act::Effect(e) => {
             animcfg::set_effect(e);
             crate::minimize::config_changed();
@@ -611,6 +613,9 @@ fn blocks(page: usize) -> Vec<Block> {
         }
         LOOK_PAGE => {
             let slider = |o: Opt, t: &'static str| Row::Slider(o, t, value(o), slider_label(o), true);
+            // Só valem no desfoque ao vivo.
+            let live = config::back() == config::Back::Live;
+            let blur = |o: Opt, t: &'static str| Row::Slider(o, t, value(o), slider_label(o), live);
             vec![
                 Block::Label("Tema dos ícones"),
                 Block::Skins,
@@ -627,17 +632,12 @@ fn blocks(page: usize) -> Vec<Block> {
                     "Vidro mais claro, com brilho nas bordas e reflexo, como no macOS Tahoe",
                     config::liquid_glass(),
                 )]),
-                Block::Card(vec![Row::ToggleSub(
-                    Opt::OwnBlur,
-                    "Desfoque próprio (beta)",
-                    "Desfoca ao vivo o que está atrás, sem depender dos efeitos de transparência do Windows",
-                    config::own_blur().unwrap_or(!config::light_anim()),
-                )]),
-                Block::Label("Personalizar o vidro"),
+                Block::Label("Fundo"),
                 Block::Card(vec![
-                    slider(Opt::GlassBlur, "Intensidade do desfoque"),
-                    slider(Opt::GlassSat, "Saturação do fundo"),
-                    slider(Opt::GlassBright, "Brilho do fundo"),
+                    Row::Back,
+                    blur(Opt::GlassBlur, "Intensidade do desfoque"),
+                    blur(Opt::GlassSat, "Saturação do fundo"),
+                    blur(Opt::GlassBright, "Brilho do fundo"),
                     Row::Swatches("Cor do vidro"),
                 ]),
                 Block::Label("Predefinições de vidro"),
@@ -913,6 +913,28 @@ impl Win {
                             text(&tr(e.label()), Font::Body, r, center, ink);
                         }
                         text(&tr("Efeito"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, if *on { pal.ink } else { pal.dim });
+                    }
+                    Row::Back => {
+                        let (sw, sh) = (118.0 * s, 30.0 * s);
+                        let x0 = rx - config::Back::ALL.len() as f32 * sw;
+                        fill(&mut pm, [x0, cy - sh / 2.0, rx - x0, sh], 8.0 * s, pal.control);
+                        for (i, b) in config::Back::ALL.into_iter().enumerate() {
+                            let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
+                            let selected = b == config::back();
+                            if selected {
+                                fill(&mut pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+                            } else {
+                                zones.push(Zone { r, radius: 8.0 * s, act: Act::Back(b) });
+                            }
+                            let name = match b {
+                                config::Back::Live => "Ao vivo",
+                                config::Back::Calm if crate::glass::windows_transparency() => "Do Windows",
+                                config::Back::Calm => "Papel de parede",
+                                config::Back::Solid => "Cor lisa",
+                            };
+                            text(&tr(name), Font::Body, r, center, if selected { WHITE } else { pal.ink });
+                        }
+                        text(&tr("Atrás do vidro"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
                     }
                     Row::Module(slot, up, down) => {
                         let m = slot.module;
@@ -1870,6 +1892,14 @@ mod tests {
             let b = w.buf.as_ref().unwrap();
             let px = unsafe { std::slice::from_raw_parts(b.bits, (b.w * b.h * 4) as usize) };
             std::fs::write(format!("target/config_{}x{}.bgra", b.w, b.h), px).unwrap();
+            // O fim da página: a escolha do fundo.
+            w.scroll = 620.0;
+            w.redraw();
+            let b = w.buf.as_ref().unwrap();
+            let px = unsafe { std::slice::from_raw_parts(b.bits, (b.w * b.h * 4) as usize) };
+            std::fs::write("target/config_fundo.bgra", px).unwrap();
+            let backs = w.zones.iter().filter(|z| matches!(z.act, Act::Back(_))).count();
+            assert_eq!(backs, config::Back::ALL.len() - 1);
         });
         unsafe {
             let _ = DestroyWindow(hwnd());

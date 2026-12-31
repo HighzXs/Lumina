@@ -263,7 +263,7 @@ fn over(under: [u8; 4], top: [u8; 4]) -> [u8; 4] {
 #[allow(clippy::too_many_arguments)]
 fn glaze(pm: &mut PixmapMut, rect: [i32; 4], radius: f32, s: f32, origin: (i32, i32), clear: &Backdrop, frost: &Backdrop, pal: &Palette, cards: &[[f32; 4]]) {
     let [l, t, w, h] = rect;
-    let light = crate::light_theme();
+    let light = crate::glass::light();
     let base = Glaze { back: clear, frost: Some(frost), tint: pal.glass, light, bezel: Some(BEZEL * s), bgra: true };
     lens::pane(pm, &Plate { l, t, r: l + w, b: t + h, radius }, origin, &base);
     let card = Glaze { tint: over(pal.glass, pal.card), bezel: Some(CARD_BEZEL * s), ..base };
@@ -743,8 +743,18 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    /// Para a janela de Configurações, que tem fundo próprio.
     pub(crate) fn new() -> Self {
-        let mut p = Self::base();
+        Self::on(crate::light_theme())
+    }
+
+    /// Para os painéis, por cima do vidro.
+    fn pane() -> Self {
+        Self::on(crate::glass::light())
+    }
+
+    fn on(light: bool) -> Self {
+        let mut p = Self::base(light);
         // Cor da tinta escolhida nas Configurações (a opacidade de cada camada continua).
         if let Some([r, g, b]) = crate::config::glass_tint() {
             p.tint = [r, g, b, p.tint[3]];
@@ -753,9 +763,9 @@ impl Palette {
         p
     }
 
-    fn base() -> Self {
+    fn base(light: bool) -> Self {
         let accent = crate::accent_color().unwrap_or([0, 120, 212, 255]);
-        if crate::light_theme() {
+        if light {
             Self {
                 tint: [249, 249, 251, 205],
                 border: [0, 0, 0, 40],
@@ -1298,7 +1308,7 @@ impl Panel {
         let (bw, bh) = (buf.w, buf.h);
         let (memdc, bits) = (buf.memdc, buf.bits);
         let s = self.scale;
-        let pal = Palette::new();
+        let pal = Palette::pane();
         let (m, mt) = self.margins();
         let (w, h) = (self.w as f32, self.h as f32);
         let bytes = unsafe { std::slice::from_raw_parts_mut(bits, (bw * bh * 4) as usize) };
@@ -1379,7 +1389,7 @@ impl Panel {
                 glaze(&mut pm, [m as i32, mt as i32, self.w, self.h], radius, s, origin, clear, frost, &pal, &cards);
             } else if sheen {
                 // O brilho tem degradês que não podem ser esticados: vai no tamanho cheio, depois.
-                crate::render::glass_sheen(&mut pm, m, mt, m + w, mt + h, radius, crate::light_theme(), 8.0 * s);
+                crate::render::glass_sheen(&mut pm, m, mt, m + w, mt + h, radius, crate::glass::light(), 8.0 * s);
             }
             keep(&mut px, pm.data_mut());
             self.bg_cache = Some(Drawn { key, lens: panes.as_ref().map(|(clear, _)| (clear.clone(), at, cards)), shade, px });
@@ -2864,7 +2874,7 @@ mod bg_tests {
         let blurred = std::mem::replace(&mut px, sharp);
         crate::glass::frost_over(&mut px, &blurred);
         let frost = Backdrop { px, w, h, x: 0, y: 0, down: 4 };
-        let pal = Palette::new();
+        let pal = Palette::pane();
         let tile = || Card::Tile(Tile { glyph: 0, title: String::new(), sub: String::new(), on: false, open: 0, toggle: 0 });
         let cards = card_rects(&[tile(), tile(), tile(), tile(), tile(), tile()], 0.0, 340.0, 1.0);
         let mut out = tela.clone();

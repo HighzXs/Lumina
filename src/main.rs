@@ -238,7 +238,7 @@ impl Dock {
                 icon_size,
                 icons_mtime: icons_mtime(),
                 m,
-                theme: Theme::new(light_theme(), accent_color()),
+                theme: Theme::new(glass::light(), accent_color()),
                 pixmap: Pixmap::new(w as u32, h as u32).expect("pixmap"),
                 memdc,
                 dib,
@@ -342,7 +342,7 @@ impl Dock {
         self.scale = monitor_scale(self.monitor);
         let w = self.monitor_bounds.right - self.monitor_bounds.left;
         self.m = Metrics::new(self.scale);
-        self.theme = Theme::new(light_theme(), accent_color());
+        self.theme = Theme::new(glass::light(), accent_color());
         if let Some(fx) = &self.glass_fx {
             fx.set_radius(self.m.radius);
         }
@@ -2083,7 +2083,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // Tema claro/escuro ou cor de destaque mudou: refaz as cores do dock.
                 with_dock(hwnd, |d| {
-                    d.theme = Theme::new(light_theme(), accent_color());
+                    d.theme = Theme::new(glass::light(), accent_color());
                     d.redraw();
                 });
                 restyle();

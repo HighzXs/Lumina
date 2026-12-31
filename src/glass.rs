@@ -1,6 +1,6 @@
 //! Fundo de vidro, recortado num retângulo de cantos arredondados (raio 0 na topbar). Quatro
 //! jeitos de preencher, escolhidos por [`mode`]: o desfoque do DWM, o plano de fundo desfocado
-//! uma vez (still.rs), a foto da tela ao vivo (opção) e uma cor sólida (modo jogo).
+//! uma vez (still.rs), a foto da tela ao vivo (opção) e uma cor sólida (modo jogo ou opção).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -65,7 +65,7 @@ pub enum Mode {
     Still,
     /// Foto da tela por cima das janelas (opção "Desfoque próprio").
     Live,
-    /// Cor lisa, sem desfoque nenhum (modo jogo).
+    /// Cor lisa, sem desfoque nenhum (modo jogo ou escolha do usuário).
     Solid,
 }
 
@@ -76,7 +76,20 @@ pub fn mode() -> Mode {
     let live = crate::config::own_blur().unwrap_or(!crate::config::light_anim());
     // A leitura da tela falhou há pouco: vidro parado até a próxima tentativa.
     let broken = live && crate::magnify::broken();
-    choose(crate::gamemode::cuts().solid, live && !broken, broken || !windows_transparency() || crate::config::light_anim())
+    choose(crate::gamemode::cuts().solid || crate::config::solid_glass(), live && !broken, broken || !windows_transparency() || crate::config::light_anim())
+}
+
+/// O vidro é claro? Com a cor lisa vale a cor escolhida (branco com o Windows escuro pede texto preto);
+/// no resto, o tema do Windows.
+pub fn light() -> bool {
+    match crate::config::glass_tint().filter(|_| crate::config::solid_glass()) {
+        Some(c) => bright(c),
+        None => crate::light_theme(),
+    }
+}
+
+fn bright([r, g, b]: [u8; 3]) -> bool {
+    0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 150.0
 }
 
 fn choose(game: bool, live: bool, still: bool) -> Mode {
@@ -106,6 +119,8 @@ struct Own {
     still: Image,
     /// Número da foto parada já enviada (still.rs).
     still_made: u64,
+    /// Cor do fundo liso posto no visual.
+    solid: [u8; 3],
     /// Modo do pincel posto no visual.
     shown: Option<Mode>,
     last: Option<Instant>,
@@ -494,12 +509,15 @@ impl Inner {
 
     fn show_solid(&self) {
         let mut st = self.own.borrow_mut();
-        if st.shown == Some(Mode::Solid) {
+        // A cor do vidro escolhida nas Configurações, ou a do tema do Windows.
+        let color = crate::config::glass_tint().unwrap_or(if crate::light_theme() { [243; 3] } else { [32; 3] });
+        if st.shown == Some(Mode::Solid) && st.solid == color {
             return;
         }
-        let v = if crate::light_theme() { 243 } else { 32 };
-        if let Ok(brush) = self.compositor.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: v, G: v, B: v }) {
+        let [r, g, b] = color;
+        if let Ok(brush) = self.compositor.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: r, G: g, B: b }) {
             let _ = self.visual.SetBrush(&brush);
+            st.solid = color;
             self.leave_live(&mut st, Mode::Solid);
         }
     }
@@ -714,7 +732,7 @@ impl Inner {
 // ---------------------------------------------------------------------------------------------
 
 /// "Efeitos de transparência" do Windows (Configurações > Personalização > Cores); relido a cada 1 s.
-fn windows_transparency() -> bool {
+pub fn windows_transparency() -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
     static AT: AtomicU64 = AtomicU64::new(0);
@@ -1088,6 +1106,14 @@ mod tests {
         assert_eq!(choose(false, true, true), Mode::Live);
         assert_eq!(choose(false, false, true), Mode::Still);
         assert_eq!(choose(false, false, false), Mode::Dwm);
+    }
+
+    #[test]
+    fn texto_acompanha_a_cor_lisa() {
+        assert!(bright([245, 245, 247]));
+        // As outras cores oferecidas ficam com texto branco.
+        let dark = crate::glassprof::TINTS.iter().filter_map(|(_, c)| *c).filter(|c| !bright(*c)).count();
+        assert_eq!(dark, crate::glassprof::TINTS.len() - 2);
     }
 
     #[test]

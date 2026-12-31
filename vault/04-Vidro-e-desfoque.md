@@ -5,7 +5,7 @@ Arquivos: `glass.rs`, `glassprof.rs`, `render.rs` (tinta/Liquid), `panel.rs` (`P
 ## Os quatro modos (`glass::mode`, `choose`)
 | Modo | Quando | Custo | Aparece em print/transmissao |
 |---|---|---|---|
-| `Solid` | modo jogo com o corte `game_solid` | nenhum | sim |
+| `Solid` | modo jogo com o corte `game_solid`, ou a escolha "Cor lisa" (`solid_glass=1`) | nenhum | sim |
 | `Live` | so com `own_blur=1` (opcao do usuario) | o mais alto | sim (desde 2026-12-30) |
 | `Still` | transparencia do Windows desligada ou modo leve | uma foto, refeita so quando muda | sim |
 | `Dwm` | o resto (transparencia do Windows ligada) | o do Windows | sim |
