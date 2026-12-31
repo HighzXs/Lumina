@@ -10,6 +10,8 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 | `anim_presets.txt` | predefinicoes da animacao (`[nome]` + linhas do perfil) |
 | `glass_presets.txt` | predefinicoes do vidro (`[nome]` + `opacity,liquid,blur,sat,bright,tint`) |
 | `pinned.txt` | apps fixados (um caminho por linha ou `shell:AppsFolder\...`) |
+| `icons.txt` | icones trocados: `nome.exe=imagem` (`apps::icon_key`); o dock nota a mudanca do arquivo sozinho |
+| `icons\` | copias das imagens escolhidas em "Trocar icone..."; a antiga sai quando troca ou volta ao original |
 | `launches.txt` | contador de aberturas do lancador (pessoal; nao distribuir) |
 | `colors.db` | cache SQLite das cores dos apps |
 | `taskbar_state`, `minanimate_state`, `open_hidden` | estado para restaurar a barra do Windows / animacao nativa apos crash |

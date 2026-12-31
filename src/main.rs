@@ -19,6 +19,7 @@ mod glass;
 mod glassprof;
 mod guard;
 mod i18n;
+mod iconpick;
 mod keyboard;
 mod launcher;
 mod log;
@@ -115,6 +116,8 @@ const MENU_LOCATION: usize = 7;
 const MENU_MORE: usize = 8;
 const MENU_UPDATE: usize = 9;
 const MENU_SEP: usize = 10;
+const MENU_ICON: usize = 11;
+const MENU_ICON_BACK: usize = 12;
 /// Itens das janelas do app: MENU_WINDOW + índice.
 const MENU_WINDOW: usize = 100;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -1622,6 +1625,12 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
                 let text = HSTRING::from(crate::i18n::tr(text));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_SEP, &text);
             }
+            let text = HSTRING::from(crate::i18n::tr("Trocar ícone…"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_ICON, &text);
+            if apps::has_override(source) {
+                let text = HSTRING::from(crate::i18n::tr("Voltar ao ícone original"));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_ICON_BACK, &text);
+            }
             match windows.len() {
                 0 => {}
                 1 => {
@@ -1699,6 +1708,12 @@ unsafe fn context_menu(hwnd: HWND, target: Option<(String, String, bool, Vec<HWN
                 apps::shell_menu(hwnd, &source, pt, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align);
                 return;
             }
+            MENU_ICON => {
+                iconpick::choose(&source);
+                return;
+            }
+            // O `refresh` do fim nota o arquivo mudado e pede os ícones de novo.
+            MENU_ICON_BACK => iconpick::restore(&source),
             MENU_PIN => {
                 with_dock(hwnd, |d| apps::set_pinned(&mut d.apps, &key, !pinned));
             }
@@ -2158,7 +2173,7 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 use windows::Win32::Foundation::HINSTANCE;
 
 fn main() -> windows::core::Result<()> {
-    if guard::run_if_requested() || wallpaper::preview_if_requested() {
+    if guard::run_if_requested() || iconpick::run_if_requested() || wallpaper::preview_if_requested() {
         return Ok(());
     }
     i18n::initialize();

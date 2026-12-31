@@ -382,13 +382,18 @@ fn exe_key(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Ícones trocados por fora (`nome.exe=C:\caminho\icone.ico`), escrito pelo IconesTahoe.
+/// Ícones trocados (`nome.exe=C:\caminho\icone.ico`), escrito por `iconpick.rs` e pelo IconesTahoe.
 pub fn icons_path() -> PathBuf {
     config_path().with_file_name("icons.txt")
 }
 
+/// Nome de `source` no `icons.txt`.
+pub fn icon_key(source: &str) -> String {
+    if source == START { "start".to_string() } else { exe_key(source) }
+}
+
 fn icon_override(source: &str) -> Option<String> {
-    let key = if source == START { "start".to_string() } else { exe_key(source) };
+    let key = icon_key(source);
     std::fs::read_to_string(icons_path())
         .ok()?
         .lines()
@@ -398,7 +403,7 @@ fn icon_override(source: &str) -> Option<String> {
         .filter(|p| Path::new(p).exists())
 }
 
-/// O ícone deste app foi trocado por fora?
+/// O ícone deste app foi trocado?
 pub fn has_override(source: &str) -> bool {
     icon_override(source).is_some()
 }
@@ -489,6 +494,12 @@ pub fn load_icon(source: &str, size: i32) -> Option<Pixmap> {
     if source == START && path.is_none() {
         return start_icon(size as u32);
     }
+    // O Windows daria a uma imagem o ícone do tipo de arquivo, não o desenho dela.
+    if let Some(p) = path.as_deref().filter(|p| crate::iconpick::is_image(p))
+        && let Some(icon) = crate::iconpick::load(Path::new(p), size)
+    {
+        return Some(icon);
+    }
     let source = path.unwrap_or_else(|| source.to_string());
     unsafe {
         let factory: IShellItemImageFactory =
@@ -503,7 +514,7 @@ pub fn load_icon(source: &str, size: i32) -> Option<Pixmap> {
 }
 
 /// Corta as margens transparentes do ícone, para todos ocuparem a caixa por igual.
-fn trim_transparent(pm: Pixmap) -> Option<Pixmap> {
+pub fn trim_transparent(pm: Pixmap) -> Option<Pixmap> {
     let (w, h) = (pm.width(), pm.height());
     let alpha = |x: u32, y: u32| pm.data()[((y * w + x) * 4 + 3) as usize];
     let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
