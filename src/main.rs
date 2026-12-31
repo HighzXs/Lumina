@@ -27,6 +27,7 @@ mod media;
 mod animprof;
 mod minimize;
 mod lens;
+mod magnify;
 mod load;
 mod music;
 mod stall;
@@ -1544,13 +1545,17 @@ fn accent_color() -> Option<[u8; 4]> {
 /// Janela em primeiro plano mudou: atualiza o destaque do app em foco na hora.
 unsafe extern "system" fn on_foreground(
     _: HWINEVENTHOOK,
-    _: u32,
+    event: u32,
     hwnd: HWND,
     _: i32,
     _: i32,
     _: u32,
     _: u32,
 ) {
+    // Minimizar e restaurar também passam por aqui, e não mudam quem está em foco.
+    if event == EVENT_SYSTEM_FOREGROUND {
+        winkey::foreground(hwnd);
+    }
     with_docks(|d| {
         d.cover_dirty = true;
         // O que está atrás do vidro mudou: re-amostra depois que a animação do Windows acaba.

@@ -630,7 +630,7 @@ fn blocks(page: usize) -> Vec<Block> {
                 Block::Card(vec![Row::ToggleSub(
                     Opt::OwnBlur,
                     "Desfoque próprio (beta)",
-                    "Desfoca ao vivo o que está atrás. O dock não aparece em prints e transmissões",
+                    "Desfoca ao vivo o que está atrás, sem depender dos efeitos de transparência do Windows",
                     config::own_blur().unwrap_or(!config::light_anim()),
                 )]),
                 Block::Label("Personalizar o vidro"),

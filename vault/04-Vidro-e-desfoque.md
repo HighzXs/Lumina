@@ -6,7 +6,7 @@ Arquivos: `glass.rs`, `glassprof.rs`, `render.rs` (tinta/Liquid), `panel.rs` (`P
 | Modo | Quando | Custo | Aparece em print/transmissao |
 |---|---|---|---|
 | `Solid` | modo jogo com o corte `game_solid` | nenhum | sim |
-| `Live` | so com `own_blur=1` (opcao do usuario) | o mais alto | **nao** |
+| `Live` | so com `own_blur=1` (opcao do usuario) | o mais alto | sim (desde 2026-12-30) |
 | `Still` | transparencia do Windows desligada ou modo leve | uma foto, refeita so quando muda | sim |
 | `Dwm` | o resto (transparencia do Windows ligada) | o do Windows | sim |
 
@@ -34,27 +34,28 @@ Refaz quando o plano de fundo muda (`SPI_SETDESKWALLPAPER`), ou a cada 60 s se q
 
 ## Desfoque ao vivo (`Live`, o padrao desde 2026-12-26)
 Configuracoes -> Aparencia -> "Desfoque proprio" (`own_blur`; ausente = ligado, menos no modo leve). Pedido do dono,
-depois de a leitura da tela ficar leve (`screen.rs`). `exclude_own_windows()` usa
-`WDA_EXCLUDEFROMCAPTURE`, por isso **o dock some de prints, Meet e OBS**. Ate a 0.6.0 isto ligava sozinho com a
-transparencia desligada (era a causa do dock sumir na transmissao). `capture_blur`: `BitBlt` em tamanho cheio
+depois de a leitura da tela ficar leve. Ate 2026-12-30 o dock se marcava com `WDA_EXCLUDEFROMCAPTURE` para nao sair na
+propria foto, e por isso **sumia de prints, Meet e OBS**. Agora quem tira o dock da foto e a Lupa (`magnify.rs`), e ele aparece
+em toda captura. `capture_blur`: foto em tamanho cheio
 da janela com folga, reduzida pela **media** de cada bloco 4x4 (`glass::shrink`) e desfocada. A area lida fica
 presa a grade de 4 px da tela (`snap`) e o pincel e posto como no vidro parado (`Scale` 4 + `Offset`): o que nao
 se mexe atras do dock sai igual em toda foto. Antes era `StretchBlt` `COLORONCOLOR` (1 pixel de cada 16, grade
 andando com a janela): o fundo tremia na animacao e texto atras piscava.
 
-## Leitura da tela pela placa (`screen.rs`, 2026-12-26)
-Medido fora do dock: com o `BitBlt` no ritmo da lente a area de trabalho inteira perdia quadros (60 -> 40 a 59/s,
-conforme o que se move; ~17 ms por foto). O registro do dock nao mostrava isso, porque ele conta os proprios
-quadros pelo vblank. O Desktop Duplication entrega o ultimo quadro pronto (1 a 5 ms) sem parar o compositor, e as
-janelas com `WDA_EXCLUDEFROMCAPTURE` tambem nao aparecem nele. Um leitor por monitor, na placa em que ele esta
-ligado; solto apos 30 s sem uso, ao sair do modo `Live` e no modo jogo. Falhou (monitor girado, placa sem suporte):
-`BitBlt`, e nova tentativa em 30 s. Janela recem-marcada espera dois quadros antes da leitura (`Want::fresh`).
-Sem a lente, o desfoque proprio agora tambem acompanha o que se move atras (`follow`, ate 30/s; parado, 5/s).
-Todas as fotos saem de uma thread fixa (`on_photo_thread`).
+## Leitura da tela pela Lupa (`magnify.rs`, 2026-12-30)
+API de Ampliacao do Windows: `MagSetWindowFilterList` ignora as janelas da Lumina so nesta leitura, e a imagem chega por
+`MagSetImageScalingCallback`. Trocou o Desktop Duplication (`screen.rs`), que so sabia ignorar janelas marcadas como fora das
+capturas. Medido: 60 quadros/s na area de trabalho com 30 e 60 fotos/s, sem quadro perdido; foto de 8 a 15 ms (espera o
+compositor, numa thread a parte); CPU por foto de painel 1,3 -> ~3 ms, dock ~2 ms.
 
-A placa tambem reduz a foto (`GenerateMips`: 1/2 para a lente, 1/4 para o resto), e o processador le so a versao pequena;
-o desfoque multiplica pelo inverso em vez de dividir. CPU por foto de um painel 400x560: 3,3 -> 1,3 ms (com a lente,
-11,6 -> 4,8). Medir: `cargo test --release custo_da_foto -- --ignored --nocapture`.
+Tres armadilhas, todas achadas em teste:
+- **Nunca redimensionar a janela da Lupa**: ela guarda a memoria do tamanho em que nasceu e le-la depois derruba o programa.
+  Uma janela por tamanho (`Lens`), em tamanhos arredondados.
+- **Nunca encerrar a thread**: depois de encerrada, a Lupa nao funciona em outra. `release` so solta as janelas.
+- A thread precisa bombear mensagens (janela de topo sem bomba prende quem manda mensagem a todas).
+
+Falhou: vidro parado por 30 s (`broken`) e nova tentativa; nunca volta a esconder o dock das capturas.
+Testes de tela: `cargo test --release lupa_ -- --ignored --nocapture`.
 
 ## Foto ao vivo fora da thread do dock
 Ler a tela (`BitBlt`) espera o compositor: ~20 ms. Antes isso rodava na thread do dock a cada movimento do

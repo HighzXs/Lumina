@@ -2450,8 +2450,9 @@ fn close_now(restore: bool) {
     };
     if let Some(p) = taken {
         unsafe {
-            if restore && GetForegroundWindow() == p.hwnd && IsWindow(Some(p.prev_fg)).as_bool() {
-                let _ = SetForegroundWindow(p.prev_fg);
+            let back = crate::winkey::back_to(p.prev_fg);
+            if restore && GetForegroundWindow() == p.hwnd && IsWindow(Some(back)).as_bool() {
+                let _ = SetForegroundWindow(back);
             }
         }
         // Bloco: a foto volta para o item e o painel some já (antes de destruir, para não

@@ -73,7 +73,7 @@ mod tests {
     fn compacta_a_tela() {
         for x in [10, 1930] {
             let m = crate::screen::monitor_of(windows::Win32::Foundation::RECT { left: x, top: 10, right: x + 10, bottom: 20 });
-            let Some(px) = crate::screen::read(m, m, 1) else { continue };
+            let Some(px) = crate::magnify::read(m) else { continue };
             let px: Vec<u32> = px.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
             for _ in 0..3 {
                 let at = std::time::Instant::now();

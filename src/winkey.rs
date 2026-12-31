@@ -1,12 +1,13 @@
 //! Tecla Windows sozinha abre o lançador em vez do menu Iniciar. Win com outra tecla (Win+E,
 //! Win+D...) segue normal, e o Ctrl+Esc continua abrindo o Iniciar do Windows.
 //!
-//! Limite do Windows: com uma janela de administrador em foco o gancho não recebe as teclas,
-//! e aí o Iniciar abre como sempre.
+//! Com uma janela de administrador em foco o Windows não entrega as teclas ao gancho, e o Iniciar
+//! abre. Aí quem age é [`foreground`]: o Iniciar tomou o foco de um programa desses, então o lançador
+//! abre por cima (e o Iniciar, sem foco, se fecha).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -103,11 +104,92 @@ fn release_masked(win: VIRTUAL_KEY) {
     }
 }
 
+/// Janela de administrador que estava em foco (0 = a última em foco não era de administrador).
+static ADMIN: AtomicIsize = AtomicIsize::new(0);
+/// A do Iniciar que o lançador cobriu, e a de administrador de antes dela.
+static COVERED: AtomicIsize = AtomicIsize::new(0);
+static BEFORE: AtomicIsize = AtomicIsize::new(0);
+
+/// Programa do menu Iniciar (no Windows 11 o foco vai para a busca, que é outro processo).
+fn is_start(exe: &str) -> bool {
+    let name = exe.rsplit('\\').next().unwrap_or(exe);
+    ["StartMenuExperienceHost.exe", "SearchHost.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// A janela em foco mudou (gancho do dock).
+pub fn foreground(hwnd: HWND) {
+    let on = THREAD.load(Ordering::Acquire);
+    if on == 0 || on == u32::MAX || hwnd.is_invalid() || crate::elevate::is_elevated() {
+        return;
+    }
+    let mut pid = 0;
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let admin = ADMIN.load(Ordering::Relaxed);
+    if admin == 0 || !is_start(&crate::apps::process_path(pid)) {
+        ADMIN.store(if crate::elevate::above_us(pid) { hwnd.0 as isize } else { 0 }, Ordering::Relaxed);
+        return;
+    }
+    ADMIN.store(0, Ordering::Relaxed);
+    COVERED.store(hwnd.0 as isize, Ordering::Relaxed);
+    BEFORE.store(admin, Ordering::Relaxed);
+    // Uma tecla nossa agora conta como a última entrada: o Windows deixa o lançador pegar o foco.
+    let tap = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: MASK, dwFlags: flags, ..Default::default() } },
+    };
+    unsafe { SendInput(&[tap(KEYBD_EVENT_FLAGS(0)), tap(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
+    if !crate::panel::is_open("launcher") {
+        open_launcher();
+    }
+}
+
+/// Para onde o foco volta ao fechar um painel: nunca para o Iniciar que o lançador cobriu.
+pub fn back_to(prev: HWND) -> HWND {
+    // Vale uma vez: o Iniciar usa sempre a mesma janela, e da próxima ele pode ter sido aberto de propósito.
+    if !prev.is_invalid() && COVERED.compare_exchange(prev.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        HWND(BEFORE.load(Ordering::Relaxed) as *mut std::ffi::c_void)
+    } else {
+        prev
+    }
+}
+
 fn open_launcher() {
     unsafe {
         // Os docks são recriados (monitores, configurações): procura a janela na hora.
         if let Ok(dock) = FindWindowW(w!("Lumina"), None) {
             let _ = PostMessageW(Some(dock), crate::WM_LAUNCHER, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconhece_o_iniciar() {
+        assert!(is_start(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
+        assert!(is_start(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\searchhost.exe"));
+        assert!(!is_start(r"C:\Windows\explorer.exe") && !is_start(""));
+    }
+
+    #[test]
+    fn foco_volta_para_o_programa_e_nao_para_o_iniciar() {
+        let w = |n: isize| HWND(n as *mut std::ffi::c_void);
+        COVERED.store(7, Ordering::Relaxed);
+        BEFORE.store(9, Ordering::Relaxed);
+        assert_eq!(back_to(w(7)), w(9));
+        assert_eq!(back_to(w(5)), w(5));
+        assert_eq!(back_to(w(0)), w(0));
+    }
+
+    #[test]
+    fn sabe_quem_roda_acima_da_gente() {
+        assert!(!crate::elevate::above_us(std::process::id()));
+        // O processo System nunca abre o token para um programa comum.
+        assert!(crate::elevate::is_elevated() || crate::elevate::above_us(4));
     }
 }

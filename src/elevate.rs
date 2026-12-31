@@ -44,6 +44,29 @@ pub fn is_elevated() -> bool {
     })
 }
 
+/// O processo `pid` roda como administrador e este não? (Aí o Windows esconde de nós o teclado dele.)
+pub fn above_us(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if is_elevated() {
+        return false;
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok();
+        let _ = CloseHandle(process);
+        // Um programa comum nem consegue abrir o token de um administrador.
+        if !opened {
+            return true;
+        }
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenElevation, Some(&mut info as *mut _ as *mut _), size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && info.TokenIsElevated != 0
+    }
+}
+
 /// Deixa chegar, vindas de programas comuns: os ícones da bandeja (`WM_COPYDATA`), os avisos da
 /// barra reservada do Explorer (`WM_APP + 1` e `appbar`), o pedido de fechar e as mensagens
 /// registradas que a Lumina entende. Vale para o processo inteiro; sem elevação não faz nada.

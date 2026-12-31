@@ -18,7 +18,7 @@ copiar, iniciar de novo. Para sair com seguranca pelo app: menu do dock -> Sair 
 - **Shell do Claude virtualizado (MSIX)**: o `%APPDATA%` visto pelo shell e uma copia virtual. Para ler o log/config
   **reais**, copie por WMI: `Invoke-CimMethod Win32_Process Create "cmd /c copy /y %APPDATA%\Lumina\lumina*.log <destino>"`.
   Para **iniciar** o exe novo use tambem `Win32_Process Create` (fora da virtualizacao).
-- **Screenshots nao mostram o dock** quando o desfoque proprio esta ativo (`WDA_EXCLUDEFROMCAPTURE`). Validar visual com o dono.
+- Prints mostram o dock em qualquer modo desde 2026-12-30 (`magnify.rs`).
 - Dois processos `lumina` = dock + vigia. Matar so um pode acionar o vigia (restaura a barra do Windows).
 - `panic = "abort"`: um panic derruba o dock.
 - Arquivos `.rs` usam CRLF/LF mistos; ao editar por script, normalizar antes de buscar texto.

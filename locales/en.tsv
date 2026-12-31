@@ -253,7 +253,7 @@ Verde	Green
 Vermelho	Red
 Liquid Glass (beta)	Liquid Glass (beta)
 Desfoque próprio (beta)	Own blur (beta)
-Desfoca ao vivo o que está atrás. O dock não aparece em prints e transmissões	Blurs what is behind, live. The dock does not show up in screenshots and streams
+Desfoca ao vivo o que está atrás, sem depender dos efeitos de transparência do Windows	Blurs what is behind, live, without needing the Windows transparency effects
 Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos	Static glass, no motion blur and up to 60 frames per second: uses far less
 Modo jogo	Game mode
 Aliviar com programa pesado	Ease off for heavy programs

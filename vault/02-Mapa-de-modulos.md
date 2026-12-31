@@ -29,7 +29,7 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
 ## Vidro ([[04-Vidro-e-desfoque]])
 - `glass.rs` - `Glass`: modos `Dwm`, `Still`, `Live` e `Solid` ([[04-Vidro-e-desfoque]]).
 - `lens.rs` - lente do Liquid Glass: refracao na borda do dock (`paint`, `Backdrop`) ([[04-Vidro-e-desfoque]]).
-- `screen.rs` - le um pedaco da tela pela placa de video (Desktop Duplication), para a foto ao vivo ([[04-Vidro-e-desfoque]]).
+- `magnify.rs` - le a tela sem as janelas da Lumina, pela Lupa do Windows ([[04-Vidro-e-desfoque]]). `screen.rs` so diz o monitor de um retangulo.
 - `still.rs` - foto borrada do plano de fundo para o vidro parado.
 - `stall.rs` - vigia de travamentos da thread do dock: registra mensagem lenta (>100 ms) e "TRAVOU" (>1 s sem responder), com o timer e a etapa mais demorada (`stall::step`).
 - `slim.rs` - com o dock parado, solta da RAM as DLLs que ele nao usa (algo externo le a memoria inteira e deixa 210 MB presos) e, depois de 90 s, tambem a memoria propria. Chamado pelo `load.rs`.
@@ -48,6 +48,6 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
   `perf.rs` (CPU/RAM/GPU), `power.rs`, `keyboard.rs`, `pack.rs` (fotos de janela compactadas, usadas por `minimize.rs`), `music.rs` + `media.rs` (midia tocando; uma conexao so com o servico, em `manager()`: pedir outra a cada leitura vaza),
   `overflow.rs`, `tray.rs` (host da bandeja; o repasse dos ícones ao Explorer roda numa thread à parte, para a barra não esperar por ele; arrastar um ícone até a seta dos ocultos, que vira lixeira, chama `close_app` e pede ao app que feche, sem matar o processo. `elevate.rs`: com a Lumina como admin, libera as mensagens dos programas comuns e abre tudo pelo Explorer, sem admin), `status.rs` (relogio/bateria/rede), `usage.rs` (uso do Claude/Codex), `waiting.rs` (aviso "precisa de voce").
 - `launcher.rs` - lancador tipo Spotlight (tecla Windows) com busca de apps, configuracoes, acoes, contas. Busca por apelido de executavel (`alias`): "cmd" acha o Prompt de Comando.
-- `winkey.rs` - tecla Windows sozinha abre o lancador.
+- `winkey.rs` - tecla Windows sozinha abre o lancador. Com programa de administrador em foco o gancho nao recebe a tecla: `winkey::foreground` ve o Iniciar abrir e poe o lancador por cima.
 - `stacks.rs` - Downloads e Lixeira no fim do dock.
 - `wallpaper.rs` - plano de fundo animado por shader (`wallpaper.hlsl`).
