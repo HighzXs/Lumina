@@ -541,7 +541,7 @@ impl Dock {
         // Cor lisa: já está no desenho, a janela de fundo não aparece.
         let boxed = glass::solid().is_none().then(|| render::box_rect(&slots, &self.m, self.pixmap.height() as f32)).flatten();
         self.update_glass(boxed);
-        stall::step("mandar a imagem para a tela");
+        stall::step("copiar a imagem");
 
         // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado.
         let src = self.pixmap.data();
@@ -550,6 +550,7 @@ impl Dock {
             d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
         }
 
+        stall::step("esperar o Windows pôr na tela");
         let size = SIZE { cx: self.pixmap.width() as i32, cy: self.pixmap.height() as i32 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -602,17 +603,19 @@ impl Dock {
     /// Na animação (zoom do mouse, subir/descer) a caixa muda a cada quadro. Mover a janela do vidro
     /// junto custava 1,5-3 ms por quadro na thread do dock e chegava à tela um quadro atrás do
     /// desenho. Então, animando, a janela só cresce (com folga, poucas vezes) e cada quadro muda só
-    /// o recorte arredondado, que é da Composition. Parado, ela volta ao tamanho exato da caixa
-    /// (ao lado do dock os cliques passam para o que está atrás).
+    /// o recorte arredondado, que é da Composition. Parado e sem zoom, ela volta ao tamanho exato da
+    /// caixa (ao lado do dock os cliques passam para o que está atrás). Com o mouse em cima não: ele
+    /// para e anda o tempo todo, e encolher e crescer a cada vez fazia o DWM perder quadros.
     fn update_glass(&mut self, rect: Option<(i32, i32, i32, i32)>) {
         if rect.is_none() && self.glass_win.is_none() {
             return;
         }
+        let moving = self.animating || self.hover > 0.01;
         let off = self.offset();
         let key = rect.map(|(l, t, r, b)| (l, t + off, r, b + off));
         let fresh = self.glass_rect.is_none();
         let exact = key.map(|(l, t, r, b)| (self.pos.x + l, self.pos.y + t, r - l, b - t));
-        if !fresh && key == self.glass_rect && (self.animating || self.glass_win == exact) {
+        if !fresh && key == self.glass_rect && (moving || self.glass_win == exact) {
             return;
         }
         self.glass_rect = key;
@@ -624,7 +627,7 @@ impl Dock {
             return;
         };
         let win = match self.glass_win {
-            Some(win) if self.animating && !fresh => {
+            Some(win) if moving && !fresh => {
                 let room = (self.icon_size, self.icon_size / 2);
                 let span = (self.pos.x, self.pos.x + self.pixmap.width() as i32);
                 glass_window(win, boxed, room, span)
@@ -1855,12 +1858,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     d.drag_move(d.mx_target, mouse_y(lp));
                     d.set_hover(1.0);
                     d.tip = true;
-                    // Animando, o quadro já põe a dica no lugar (uma vez por quadro, não por evento).
+                    // Animando, o quadro já põe a dica no lugar (uma vez por quadro, não por evento). Sem
+                    // animar nada mudou no desenho: redesenhar aqui custava 7-10 ms por evento.
                     if !d.animating {
                         d.update_tip();
-                    }
-                    if !d.animating {
-                        d.redraw();
                     }
                 });
                 LRESULT(0)

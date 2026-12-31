@@ -116,3 +116,7 @@ e serrilhava linha fina. Contraste falso 227 -> 134; custo igual (2,2 ms por qua
 A linha "mouse no dock" so saia com 5% de perdas ou 50 ms: 1 quadro perdido por segundo ficava calado. Agora sai com qualquer atraso, com
 o que segurou cada um (mensagem, timer, etapa), as paginas buscadas e quantas animacoes lisas vieram antes.
 Descartado: soltar a RAM (`slim.rs`) so soma 0,3 ms ao primeiro desenho (`primeiros_quadros_depois_de_soltar`).
+
+Achado pelo medidor: (1) WM_MOUSEMOVE com o zoom assentado redesenhava tudo a cada evento (7-10 ms) sem mudar nada: tirado; (2) com fundo
+de vidro, a janela dele encolhia a cada pausa do mouse e crescia de novo (o dono notou: sem fundo ficava fluido): agora so encolhe quando o
+zoom acaba (`update_glass`). O registro diz o fundo em uso (`fundo Live/Still/Dwm/Solid`).

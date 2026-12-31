@@ -176,7 +176,7 @@ pub fn dock_rest() {
     };
     let (faults, smooth) = (page_faults().wrapping_sub(r.faults), std::mem::take(&mut r.smooth));
     drop(r);
-    crate::log::line(&format!("mouse no dock: {text}; {faults} páginas buscadas; {smooth} lisas antes | {}", crate::load::snapshot()));
+    crate::log::line(&format!("mouse no dock: {text}; {faults} páginas buscadas; {smooth} lisas antes; fundo {:?} | {}", crate::glass::mode(), crate::load::snapshot()));
 }
 
 /// Resumo de uma animação que perdeu quadros, com o que segurou os primeiros; `None` = foi lisa. O
