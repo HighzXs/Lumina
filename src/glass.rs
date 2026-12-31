@@ -83,6 +83,12 @@ pub fn mode() -> Mode {
     choose(crate::gamemode::cuts().solid || crate::config::solid_glass(), live && !broken, broken || !windows_transparency() || light)
 }
 
+/// A cor lisa que vale agora (`None` = há vidro): a escolhida nas Configurações ou a do tema do Windows.
+pub fn solid() -> Option<[u8; 3]> {
+    (crate::gamemode::cuts().solid || crate::config::solid_glass())
+        .then(|| crate::config::glass_tint().unwrap_or(if crate::light_theme() { [243; 3] } else { [32; 3] }))
+}
+
 /// O vidro é claro? Com a cor lisa vale a cor escolhida (branco com o Windows escuro pede texto preto);
 /// no resto, o tema do Windows.
 pub fn light() -> bool {
@@ -513,8 +519,7 @@ impl Inner {
 
     fn show_solid(&self) {
         let mut st = self.own.borrow_mut();
-        // A cor do vidro escolhida nas Configurações, ou a do tema do Windows.
-        let color = crate::config::glass_tint().unwrap_or(if crate::light_theme() { [243; 3] } else { [32; 3] });
+        let Some(color) = solid() else { return };
         if st.shown == Some(Mode::Solid) && st.solid == color {
             return;
         }

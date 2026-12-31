@@ -3,7 +3,7 @@
 use std::f32::consts::PI;
 
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapPaint, Point,
+    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point,
     Rect, SpreadMode, Stroke, Transform,
 };
 
@@ -161,10 +161,9 @@ pub fn draw(
     theme: &Theme,
     hover: f32,
     focus: Option<usize>,
-    fast: bool,
 ) {
     draw_back(pm, slots, m, theme, hover, None);
-    draw_front(pm, slots, seps, apps, m, theme, focus, fast);
+    draw_front(pm, slots, seps, apps, m, theme, focus);
 }
 
 /// O que a lente do Liquid Glass mostra e onde a imagem do dock está na tela.
@@ -215,8 +214,12 @@ pub fn draw_back(pm: &mut Pixmap, slots: &[Slot], m: &Metrics, theme: &Theme, ho
         return;
     }
 
-    // Vidro: o desfoque vem da janela de fundo; aqui só a tinta e a borda.
+    // Vidro: o desfoque vem da janela de fundo; aqui só a tinta e a borda. Cor lisa: vai aqui mesmo, no
+    // mesmo quadro dos ícones (na janela de fundo ela sobrava fora do lugar enquanto o zoom crescia).
     if let Some(bg) = rounded_rect(l, t, r - l, b - t, m.radius) {
+        if let Some([r, g, b]) = crate::glass::solid() {
+            pm.fill_path(&bg, &solid([r, g, b, 255]), FillRule::Winding, id, None);
+        }
         pm.fill_path(&bg, &backdrop(theme, theme.tint[3], l, r), FillRule::Winding, id, None);
         let [sr, sg, sb, sa] = theme.sheen;
         let c = |a: u8| Color::from_rgba8(sr, sg, sb, a);
@@ -252,7 +255,6 @@ pub fn draw_front(
     m: &Metrics,
     theme: &Theme,
     focus: Option<usize>,
-    fast: bool,
 ) {
     let Some((_, t, _, b)) = box_rect(slots, m, pm.height() as f32) else {
         return;
@@ -271,9 +273,6 @@ pub fn draw_front(
         }
     }
 
-    // Bilinear nos quadros intermediários da animação (~2,5x mais barato); o quadro final sai em Bicubic.
-    let quality = if fast { FilterQuality::Bilinear } else { FilterQuality::Bicubic };
-    let icon_paint = PixmapPaint { quality, ..Default::default() };
     for (i, (slot, app)) in slots.iter().zip(apps).enumerate() {
         // Ícone arrastado: desenhado fora do lugar (o espaço dele continua no layout).
         let sx = slot.x + slot.dx;
@@ -288,8 +287,7 @@ pub fn draw_front(
                 let s = slot.size / iw.max(ih);
                 let ox = sx + (slot.size - iw * s) / 2.0;
                 let oy = y + (slot.size - ih * s) / 2.0;
-                let tr = Transform::from_row(s, 0.0, 0.0, s, ox, oy);
-                pm.draw_pixmap(0, 0, icon.as_ref(), &icon_paint, tr, None);
+                draw_icon(pm, icon, ox, oy, s);
             }
             None => {
                 if let Some(p) = rounded_rect(sx, y, slot.size, slot.size, slot.size * 0.22) {
@@ -312,6 +310,61 @@ pub fn draw_front(
             let y = icon_bottom + m.pad / 2.0 + 0.5 - h / 2.0;
             if let Some(indicator) = rounded_rect(x, y, w, h, h / 2.0) {
                 pm.fill_path(&indicator, &solid(color), FillRule::Winding, id, None);
+            }
+        }
+    }
+}
+
+/// Para cada pixel de destino de um eixo: o primeiro da origem e o peso de cada um. O que cai fora do
+/// ícone conta como transparente, o que suaviza a borda.
+fn icon_weights(at: f32, s: f32, from: usize, to: usize) -> Vec<(usize, usize, Vec<f32>)> {
+    let reach = (1.0 / s).max(1.0);
+    let first = (at - 1.0).floor().max(0.0) as usize;
+    let last = ((at + from as f32 * s + 1.0).ceil().max(0.0) as usize).min(to);
+    (first..last)
+        .filter_map(|p| {
+            let c = (p as f32 + 0.5 - at) / s - 0.5;
+            let (a, b) = ((c - reach).ceil() as i32, (c + reach).floor() as i32);
+            let weight = |x: i32| (1.0 - (x as f32 - c).abs() / reach).max(0.0);
+            let sum: f32 = (a..=b).map(weight).sum();
+            let (a, b) = (a.max(0), b.min(from as i32 - 1));
+            (a <= b && sum > 0.0).then(|| (p, a as usize, (a..=b).map(|x| weight(x) / sum).collect()))
+        })
+        .collect()
+}
+
+/// Desenha o ícone na escala `s` com o canto em (`x`, `y`), pela média dos pixels que caem em cada ponto.
+/// O tiny-skia só olha os vizinhos do ponto: reduzindo, linha fina sai serrilhada e treme com o zoom.
+fn draw_icon(pm: &mut Pixmap, icon: &Pixmap, x: f32, y: f32, s: f32) {
+    let (iw, ih) = (icon.width() as usize, icon.height() as usize);
+    let (pw, ph) = (pm.width() as usize, pm.height() as usize);
+    if !(s > 0.0 && s.is_finite()) {
+        return;
+    }
+    let (wx, wy) = (icon_weights(x, s, iw, pw), icon_weights(y, s, ih, ph));
+    let mut rows = vec![[0f32; 4]; wx.len() * ih];
+    for (line, out) in icon.data().chunks_exact(iw * 4).zip(rows.chunks_exact_mut(wx.len().max(1))) {
+        for ((_, a, w), o) in wx.iter().zip(out) {
+            for (w, px) in w.iter().zip(line[a * 4..].chunks_exact(4)) {
+                for (o, &v) in o.iter_mut().zip(px) {
+                    *o += w * v as f32;
+                }
+            }
+        }
+    }
+    let data = pm.data_mut();
+    for (py, a, w) in &wy {
+        for (i, (px, _, _)) in wx.iter().enumerate() {
+            let mut c = [0f32; 4];
+            for (k, w) in w.iter().enumerate() {
+                for (c, v) in c.iter_mut().zip(rows[(a + k) * wx.len() + i]) {
+                    *c += w * v;
+                }
+            }
+            let keep = 1.0 - c[3] / 255.0;
+            let at = (py * pw + px) * 4;
+            for (d, c) in data[at..at + 4].iter_mut().zip(c) {
+                *d = (c + *d as f32 * keep + 0.5) as u8;
             }
         }
     }
@@ -401,4 +454,49 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Listras finas de 1 pixel, reduzidas como no dock parado e andando de pouquinho.
+    #[test]
+    fn icone_reduzido_nao_serrilha_nem_treme() {
+        let mut icon = Pixmap::new(69, 69).unwrap();
+        for (i, px) in icon.data_mut().chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&if i % 69 % 3 == 0 { [255; 4] } else { [0, 0, 0, 255] });
+        }
+        let swing = |own: bool| {
+            let mut worst = 0u8;
+            for step in 0..10 {
+                let x = 10.0 + step as f32 * 0.1;
+                let mut pm = Pixmap::new(80, 80).unwrap();
+                if own {
+                    draw_icon(&mut pm, &icon, x, 10.0, 0.64);
+                } else {
+                    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+                    pm.draw_pixmap(0, 0, icon.as_ref(), &paint, Transform::from_row(0.64, 0.0, 0.0, 0.64, x, 10.0), None);
+                }
+                let line: Vec<u8> = (20..45).map(|x| pm.pixel(x, 30).unwrap().red()).collect();
+                worst = worst.max(line.iter().max().unwrap() - line.iter().min().unwrap());
+            }
+            worst
+        };
+        let (old, new) = (swing(false), swing(true));
+        println!("contraste falso das listras: antes {old}, agora {new}");
+        assert!(new * 2 < old, "antes {old}, agora {new}");
+    }
+
+    #[test]
+    fn icone_no_tamanho_certo_sai_igual_e_cabe_na_borda() {
+        let mut icon = Pixmap::new(4, 4).unwrap();
+        icon.fill(Color::from_rgba8(200, 100, 50, 255));
+        let mut pm = Pixmap::new(8, 8).unwrap();
+        draw_icon(&mut pm, &icon, 2.0, 2.0, 1.0);
+        let at = |x, y| pm.pixel(x, y).map(|p| (p.red(), p.alpha())).unwrap();
+        assert_eq!((at(2, 2), at(5, 5), at(1, 2), at(6, 6)), ((200, 255), (200, 255), (0, 0), (0, 0)));
+        draw_icon(&mut pm, &icon, -30.0, 6.5, 0.7);
+        draw_icon(&mut pm, &icon, 6.2, -1.4, 1.3);
+    }
 }

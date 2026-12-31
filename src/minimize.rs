@@ -2208,6 +2208,13 @@ fn can_fade(hwnd: HWND, ex: isize) -> bool {
     unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.is_ok() && flags == LWA_ALPHA && alpha == 255
 }
 
+/// Navegador (e app Electron): em tela cheia perde a moldura, mas não é jogo, que não se deve tocar.
+fn is_browser(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    ["Chrome_WidgetWin_1", "MozillaWindowClass"].contains(&String::from_utf16_lossy(&class[..n]).as_str())
+}
+
 fn park_minimized() {
     let hwnd = HWND(TO_PARK.get() as *mut c_void);
     if hwnd.is_invalid() || !on() || !block_on() || !unsafe { IsIconic(hwnd) }.as_bool() {
@@ -2218,7 +2225,7 @@ fn park_minimized() {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let framed = style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0;
-        if !framed || ex as u32 & WS_EX_TOOLWINDOW.0 != 0 || !can_fade(hwnd, ex) {
+        if !(framed || is_browser(hwnd)) || ex as u32 & WS_EX_TOOLWINDOW.0 != 0 || !can_fade(hwnd, ex) {
             return;
         }
         let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2575,7 +2582,7 @@ mod bench {
             }
         };
         let mut seen = Vec::new();
-        for kind in ["comum", "camada"] {
+        for kind in ["comum", "camada", "cheia"] {
             let mut child = std::process::Command::new("python").args(["target/prova/maxi.py", kind]).spawn().unwrap();
             let mut win = HWND::default();
             for _ in 0..40 {
@@ -2693,6 +2700,8 @@ mod bench {
         for way in 0..3 {
             pump(300);
             let hidden = layered();
+            let ours = PARKED.lock().unwrap().iter().any(|(h, _)| *h == win.0 as isize);
+            println!("volta {way}: escondida {hidden}, por este processo {ours}");
             if way == 1 {
                 crate::apps::focus_window(win);
             } else {
@@ -2706,7 +2715,8 @@ mod bench {
             pump(60);
             let moving = busy();
             pump(500);
-            back.push((hidden && moving, layered()));
+            // Escondida pelo dock instalado, que roda junto: a animação é dele, não deste processo.
+            back.push((hidden && (moving || !ours), layered()));
             capture(win);
             cover_now(win);
             let _ = unsafe { ShowWindow(win, SW_MINIMIZE) };

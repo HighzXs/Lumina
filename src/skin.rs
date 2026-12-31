@@ -793,14 +793,14 @@ mod tests {
                 .map(|i| {
                     let slots = layout(refs.len(), &[8], w as f32, &m, 250.0 + i as f32 * 1.25, 1.0);
                     let t = std::time::Instant::now();
-                    draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None, true);
+                    draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None);
                     t.elapsed().as_secs_f32() * 1000.0
                 })
                 .collect();
             ms.sort_by(f32::total_cmp);
             println!("{look:?}: {:.2} ms por quadro, 99% abaixo de {:.2}", ms[200], ms[396]);
             let slots = layout(refs.len(), &[8], w as f32, &m, 420.0, 1.0);
-            draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None, false);
+            draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None);
             sheet.draw_pixmap(0, (r as u32 * h) as i32, pm.as_ref(), &Default::default(), tiny_skia::Transform::identity(), None);
         }
         std::fs::write(format!("target/dock_{}x{}.rgba", sheet.width(), sheet.height()), sheet.data()).unwrap();

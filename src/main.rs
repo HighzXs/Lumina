@@ -525,7 +525,7 @@ impl Dock {
                 if let Some(mut layer) = kept.or_else(|| tiny_skia::Pixmap::new(w, h)) {
                     if !reuse {
                         layer.fill(tiny_skia::Color::TRANSPARENT);
-                        render::draw_front(&mut layer, &slots, &seps, &items, &self.m, &self.theme, focus, self.animating);
+                        render::draw_front(&mut layer, &slots, &seps, &items, &self.m, &self.theme, focus);
                     }
                     render::draw_back(&mut self.pixmap, &slots, &self.m, &self.theme, self.hover, Some((&back, origin)));
                     self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &Default::default(), tiny_skia::Transform::identity(), None);
@@ -534,11 +534,13 @@ impl Dock {
             }
             None => {
                 self.front = None;
-                render::draw(&mut self.pixmap, &slots, &seps, &items, &self.m, &self.theme, self.hover, focus, self.animating);
+                render::draw(&mut self.pixmap, &slots, &seps, &items, &self.m, &self.theme, self.hover, focus);
             }
         }
         stall::step("vidro");
-        self.update_glass(render::box_rect(&slots, &self.m, self.pixmap.height() as f32));
+        // Cor lisa: já está no desenho, a janela de fundo não aparece.
+        let boxed = glass::solid().is_none().then(|| render::box_rect(&slots, &self.m, self.pixmap.height() as f32)).flatten();
+        self.update_glass(boxed);
         stall::step("mandar a imagem para a tela");
 
         // RGBA (tiny-skia) -> BGRA (GDI), ambos com alfa pré-multiplicado.
@@ -603,6 +605,9 @@ impl Dock {
     /// o recorte arredondado, que é da Composition. Parado, ela volta ao tamanho exato da caixa
     /// (ao lado do dock os cliques passam para o que está atrás).
     fn update_glass(&mut self, rect: Option<(i32, i32, i32, i32)>) {
+        if rect.is_none() && self.glass_win.is_none() {
+            return;
+        }
         let off = self.offset();
         let key = rect.map(|(l, t, r, b)| (l, t + off, r, b + off));
         let fresh = self.glass_rect.is_none();

@@ -105,3 +105,9 @@ o dock estiver travado; desligar a animacao, sair ou cortar no jogo devolve toda
 ### Apps que ainda teleportavam (Claude, Chrome)
 Nao era o tamanho da janela. O Claude ja usa WS_EX_LAYERED e era pulado: `can_fade` aceita se estiver opaco e sem cor transparente.
 O Chrome minimizado sem foto (sem foco) nao era preparado: agora e, e a volta espera a foto. Teste: `maximizada_volta_animada`.
+Navegador em tela cheia (F11/video) perde a moldura e tambem era pulado: `is_browser` o aceita pela classe. Outras janelas sem moldura (jogos) seguem fora.
+
+## Icones e cor lisa ao passar o mouse (2026-12-31)
+`render::draw_icon` faz a media dos pixels (um filtro so, parado ou animando); o tiny-skia reduzia 69 para 44 px olhando so os vizinhos
+e serrilhava linha fina. Contraste falso 227 -> 134; custo igual (2,2 ms por quadro). A cor lisa e desenhada no proprio dock
+(`glass::solid`), sem a janela de fundo: ela crescia durante o zoom e o recorte chegava depois, causa provavel do quadrado preto.
