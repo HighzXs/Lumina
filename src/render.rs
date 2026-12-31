@@ -62,6 +62,8 @@ pub struct Theme {
     pub light: bool,
     /// Liquid Glass: tinta mais clara, brilho especular na borda e reflexo por dentro.
     liquid: bool,
+    /// Degradê do fundo, da esquerda para a direita: a segunda cor.
+    tint2: Option<[u8; 3]>,
 }
 
 impl Theme {
@@ -86,7 +88,12 @@ impl Theme {
         if let Some([r, g, b]) = crate::config::glass_tint() {
             tint = [r, g, b, tint[3]];
         }
-        Self { tint, border, dot, divider, sheen, accent: accent.unwrap_or(dot), light, liquid }
+        let tint2 = crate::config::glass_tint2();
+        // Cor lisa: não há o que mostrar atrás, então o degradê vai inteiro.
+        if tint2.is_some() && crate::config::solid_glass() {
+            tint[3] = 255;
+        }
+        Self { tint, border, dot, divider, sheen, accent: accent.unwrap_or(dot), light, liquid, tint2 }
     }
 }
 
@@ -163,6 +170,20 @@ pub fn draw(
 /// O que a lente do Liquid Glass mostra e onde a imagem do dock está na tela.
 pub type Lens<'a> = (&'a crate::lens::Backdrop, (i32, i32));
 
+/// Pintura do fundo: a tinta ou o degradê dela até a segunda cor, de `l` a `r`.
+fn backdrop(theme: &Theme, alpha: u8, l: f32, r: f32) -> Paint<'static> {
+    let [cr, cg, cb, _] = theme.tint;
+    let color = |[r, g, b]: [u8; 3]| Color::from_rgba8(r, g, b, alpha);
+    let shader = theme.tint2.and_then(|end| {
+        let stops = vec![GradientStop::new(0.0, color([cr, cg, cb])), GradientStop::new(1.0, color(end))];
+        LinearGradient::new(Point::from_xy(l, 0.0), Point::from_xy(r, 0.0), stops, SpreadMode::Pad, Transform::identity())
+    });
+    match shader {
+        Some(shader) => Paint { shader, anti_alias: true, ..Default::default() },
+        None => solid([cr, cg, cb, alpha]),
+    }
+}
+
 /// Fundo do dock: a lente (com imagem do que está atrás) ou a tinta sobre a janela de vidro.
 pub fn draw_back(pm: &mut Pixmap, slots: &[Slot], m: &Metrics, theme: &Theme, hover: f32, lens: Option<Lens>) {
     pm.fill(Color::TRANSPARENT);
@@ -183,14 +204,20 @@ pub fn draw_back(pm: &mut Pixmap, slots: &[Slot], m: &Metrics, theme: &Theme, ho
 
     if let Some((back, origin)) = lens {
         // A lente já se destaca pela borda: metade da tinta deixa o vidro limpo.
+        let (r_, b_) = (r - l, b - t);
         let [r, g, b, a] = theme.tint;
-        crate::lens::paint(&mut pm.as_mut(), &plate, origin, back, [r, g, b, a / 2], theme.light);
+        crate::lens::paint(&mut pm.as_mut(), &plate, origin, back, [r, g, b, if theme.tint2.is_some() { 0 } else { a / 2 }], theme.light);
+        if theme.tint2.is_some()
+            && let Some(bg) = rounded_rect(l, t, r_, b_, m.radius)
+        {
+            pm.fill_path(&bg, &backdrop(theme, a / 2, l, l + r_), FillRule::Winding, id, None);
+        }
         return;
     }
 
     // Vidro: o desfoque vem da janela de fundo; aqui só a tinta e a borda.
     if let Some(bg) = rounded_rect(l, t, r - l, b - t, m.radius) {
-        pm.fill_path(&bg, &solid(theme.tint), FillRule::Winding, id, None);
+        pm.fill_path(&bg, &backdrop(theme, theme.tint[3], l, r), FillRule::Winding, id, None);
         let [sr, sg, sb, sa] = theme.sheen;
         let c = |a: u8| Color::from_rgba8(sr, sg, sb, a);
         let stops = vec![

@@ -594,6 +594,10 @@ impl Bar {
     /// Explorer ignora janelas que não têm o tamanho exato do monitor (jogo de 1920x1081).
     fn follow_fullscreen(&mut self) {
         let on = self.sees_fullscreen();
+        if crate::rest::on(self.hmon) {
+            self.set_fullscreen(true);
+            return;
+        }
         if self.fs_app {
             unsafe {
                 let fg = GetForegroundWindow();
@@ -1767,6 +1771,11 @@ pub fn set_tray(icons: Vec<TrayEntry>) {
 /// seta (ou da principal).
 pub fn tray_list() -> Vec<TrayEntry> {
     with_bar(TRAY_BAR.get(), |b| b.tray.clone()).or_else(|| with_bar(MAIN.get(), |b| b.tray.clone())).unwrap_or_default()
+}
+
+/// O descanso do wallpaper começou ou acabou: a barra some ou volta na hora.
+pub fn rest_changed() {
+    for_bars(|b| b.follow_fullscreen());
 }
 
 /// Põe o ícone `i` na barra (`true`) ou dentro da bandeja, e guarda a escolha.

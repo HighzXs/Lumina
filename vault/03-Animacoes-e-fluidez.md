@@ -73,3 +73,9 @@ avisos eram `done`) e as opcoes (em memoria).
 ## Ideias para o sistema inteiro (se o otimizador quiser)
 - Desligar a animacao nativa de minimizar enquanto a propria roda (`disable_native`/`restore_native`, `MinAnimate`).
 - Padrao "thread de alta prioridade + pacing por vblank + pool fixo" serve para qualquer overlay animado.
+
+## Pisca ao minimizar (2026-12-31)
+A janela some no quadro em que minimiza, mas o aviso chega depois e o dock ainda calculava o destino (escondido, tinha de reaparecer)
+antes de por a foto na tela: vao vazio. Agora: (1) ao soltar o "_" com certeza, a foto ja cobre a janela (`WM_COVER`, some em 350 ms se
+nao minimizar); (2) no aviso, a foto vai antes do destino; (3) app que desenha os proprios botoes (Discord) e fotografado no clique, em
+vez de usar a foto velha do foco. O registro diz `minimizar: aviso em N ms, preparo em N ms`.

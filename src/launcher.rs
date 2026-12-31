@@ -28,7 +28,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetCursorPos, PostMessageW, SW_SHOWNORMAL, WM_APP};
 use windows::core::{HSTRING, w};
 
-use crate::apps::{APPS_FOLDER, load_icon};
+use crate::apps::APPS_FOLDER;
 use crate::i18n::tr;
 use crate::panel::{self, Event, Item, PanelContent, Widget};
 use crate::power;
@@ -212,20 +212,44 @@ fn app_key(e: &Entry) -> String {
 
 /// Ícone de `source` (item da pasta Aplicativos ou arquivo), carregado uma vez e guardado.
 fn cached_icon(source: &str, px: i32) -> Option<Pixmap> {
-    let key = format!("{px}|{source}");
+    let key = icon_id(source, px);
     if let Some(icon) = ICONS.lock().ok()?.get(&key) {
         return icon.clone();
     }
     // Carrega fora do lock: a outra thread (pré-carga ou lançador) não espera.
-    let icon = load_icon(source, px);
+    // No tema do dock. É só o desenho daqui: o ícone do Windows não muda.
+    let icon = crate::skin::icon(source, px, crate::skin::current());
     ICONS.lock().ok()?.insert(key, icon.clone());
     icon
+}
+
+/// Chave de [`ICONS`]: tamanho, tema e item.
+fn icon_id(source: &str, px: i32) -> String {
+    format!("{px}|{}|{source}", crate::skin::current() as u8)
+}
+
+/// O tema mudou: os ícones guardados não servem mais; carrega de novo os do dia a dia.
+pub fn restyle() {
+    if let Ok(mut i) = ICONS.lock() {
+        i.clear();
+    }
+    let Some(all) = APPS.lock().ok().and_then(|a| a.clone()) else { return };
+    crate::bg::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut first: Vec<&Entry> = all.iter().filter(|e| e.useful).collect();
+        first.sort_by_key(|e| Reverse(launches(&app_key(e))));
+        for e in first.into_iter().take(VISIBLE * 2) {
+            cached_icon(&app_source(e), icon_px(false));
+        }
+    });
 }
 
 /// Ícone já carregado de `source`; se ainda não estiver, pede para outra thread carregar
 /// (a lista aparece na hora com o glifo, e o ícone entra quando chega [`WM_ICONS`]).
 fn icon_or_request(source: &str, px: i32) -> Option<Pixmap> {
-    let key = format!("{px}|{source}");
+    let key = icon_id(source, px);
     if let Some(icon) = ICONS.lock().ok()?.get(&key) {
         return icon.clone();
     }
@@ -261,9 +285,10 @@ fn load_wanted() {
             next
         };
         let Some((source, px)) = next else { return };
+        let key = icon_id(&source, px);
         cached_icon(&source, px);
         if let Ok(mut w) = WANTED.lock() {
-            w.1.remove(&format!("{px}|{source}"));
+            w.1.remove(&key);
         }
         if !ICONS_POSTED.swap(true, Ordering::AcqRel) {
             let sent = unsafe {

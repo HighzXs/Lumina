@@ -75,6 +75,15 @@ pub fn set_relief(on: bool) {
     set_flag("relief", on);
 }
 
+/// Mouse parado no wallpaper esconde o dock, a barra e os ícones da área de trabalho (`rest.rs`). Padrão: ligado.
+pub fn wallpaper_rest() -> bool {
+    flag("wallpaper_rest")
+}
+
+pub fn set_wallpaper_rest(on: bool) {
+    set_flag("wallpaper_rest", on);
+}
+
 /// Um corte do modo jogo (`game_solid`, `game_anim`, `game_bar`...). Padrão: ligado.
 pub fn game(cut: &str) -> bool {
     flag(&format!("game_{cut}"))
@@ -321,6 +330,15 @@ pub fn glass_tint() -> Option<[u8; 3]> {
 
 pub fn set_glass_tint(c: Option<[u8; 3]>) {
     set("glass_tint", c.map_or("auto".into(), |[r, g, b]| format!("{r:02X}{g:02X}{b:02X}")));
+}
+
+/// Segunda cor do fundo do dock, para o degradê; `None` = uma cor só.
+pub fn glass_tint2() -> Option<[u8; 3]> {
+    get("glass_tint2").and_then(|v| parse_hex(&v))
+}
+
+pub fn set_glass_tint2(c: Option<[u8; 3]>) {
+    set("glass_tint2", c.map_or("none".into(), |[r, g, b]| format!("{r:02X}{g:02X}{b:02X}")));
 }
 
 /// Desfoque próprio do vidro (foto do fundo + desfoque no app), em vez do desfoque do Windows.

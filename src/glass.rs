@@ -73,10 +73,14 @@ pub enum Mode {
 /// desligado, vale o do Windows ou, sem a transparência (ou no modo leve), o vidro parado.
 pub fn mode() -> Mode {
     // Sem escolha do usuário: ligado, menos no modo leve (que é o vidro parado).
-    let live = crate::config::own_blur().unwrap_or(!crate::config::light_anim());
+    let light = crate::config::light_anim();
+    let live = crate::config::own_blur().unwrap_or(!light);
+    // O desfoque do Windows não dá para distorcer: com o Liquid Glass o vidro lê a tela, senão a
+    // lente some do dock e do lançador e sobra só o brilho.
+    let live = live || (crate::config::liquid_glass() && !light && windows_transparency());
     // A leitura da tela falhou há pouco: vidro parado até a próxima tentativa.
     let broken = live && crate::magnify::broken();
-    choose(crate::gamemode::cuts().solid || crate::config::solid_glass(), live && !broken, broken || !windows_transparency() || crate::config::light_anim())
+    choose(crate::gamemode::cuts().solid || crate::config::solid_glass(), live && !broken, broken || !windows_transparency() || light)
 }
 
 /// O vidro é claro? Com a cor lisa vale a cor escolhida (branco com o Windows escuro pede texto preto);

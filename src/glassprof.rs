@@ -24,6 +24,7 @@ pub struct Profile {
     pub sat: f32,
     pub bright: f32,
     pub tint: Option<[u8; 3]>,
+    pub tint2: Option<[u8; 3]>,
 }
 
 pub fn get() -> Profile {
@@ -34,6 +35,7 @@ pub fn get() -> Profile {
         sat: config::glass_sat(),
         bright: config::glass_bright(),
         tint: config::glass_tint(),
+        tint2: config::glass_tint2(),
     }
 }
 
@@ -45,6 +47,7 @@ pub fn apply(p: &Profile) {
     config::set_glass_sat(p.sat);
     config::set_glass_bright(p.bright);
     config::set_glass_tint(p.tint);
+    config::set_glass_tint2(p.tint2);
 }
 
 fn hex(c: Option<[u8; 3]>) -> String {
@@ -53,19 +56,21 @@ fn hex(c: Option<[u8; 3]>) -> String {
 
 fn to_text(p: &Profile) -> String {
     format!(
-        "opacity={}\nliquid={}\nblur={}\nsat={}\nbright={}\ntint={}\n",
+        "opacity={}\nliquid={}\nblur={}\nsat={}\nbright={}\ntint={}\ntint2={}\n",
         p.opacity,
         p.liquid as u8,
         p.blur,
         p.sat,
         p.bright,
-        hex(p.tint)
+        hex(p.tint),
+        hex(p.tint2)
     )
 }
 
 fn parse(body: &str) -> Profile {
     let mut p = get();
     p.tint = None;
+    p.tint2 = None;
     for line in body.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -77,6 +82,7 @@ fn parse(body: &str) -> Profile {
             "sat" => p.sat = num(0.0, 200.0, p.sat),
             "bright" => p.bright = num(-50.0, 50.0, p.bright),
             "tint" => p.tint = config::parse_hex(v),
+            "tint2" => p.tint2 = config::parse_hex(v),
             _ => {}
         }
     }
@@ -140,7 +146,7 @@ mod tests {
 
     #[test]
     fn ida_e_volta() {
-        let p = Profile { opacity: 35.0, liquid: true, blur: 70.0, sat: 130.0, bright: -10.0, tint: Some([31, 79, 216]) };
+        let p = Profile { opacity: 35.0, liquid: true, blur: 70.0, sat: 130.0, bright: -10.0, tint: Some([31, 79, 216]), tint2: Some([200, 40, 90]) };
         assert_eq!(parse(&to_text(&p)), p);
         let q = Profile { tint: None, ..p };
         assert_eq!(parse(&to_text(&q)), q);

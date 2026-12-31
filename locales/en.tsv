@@ -94,7 +94,6 @@ dezembro	December
 Configurações…	Settings…
 Configurações do Lumina	Lumina Settings
 Animações	Animations
-Animação ao minimizar janelas	Minimize window animation
 Efeito	Effect
 Gênio	Genie
 Escala	Scale
@@ -239,7 +238,6 @@ Personalizar o vidro	Customize the glass
 Intensidade do desfoque	Blur strength
 Saturação do fundo	Background saturation
 Brilho do fundo	Background brightness
-Cor do vidro	Glass color
 Predefinições de vidro	Glass presets
 Salvar o vidro atual	Save current glass
 Automática	Automatic
@@ -274,3 +272,45 @@ Ao vivo	Live
 Do Windows	From Windows
 Papel de parede	Wallpaper
 Cor lisa	Solid color
+Ícones	Icons
+Cor do fundo	Background color
+Cores prontas	Ready colors
+Degradê	Gradient
+Sem	Off
+Com	On
+Cor	Color
+Cor 1	Color 1
+Cor 2	Color 2
+Desenho	Drawing
+Matiz	Hue
+Saturação	Saturation
+Luz	Lightness
+Usar em todos os ícones	Use on all icons
+Estilo próprio neste app	Own style for this app
+Muda só o desenho no Lumina; os ícones do Windows ficam como estão	Changes the drawing in Lumina only; Windows icons stay as they are
+Comece por um pronto	Start from a preset
+Símbolo	Symbol
+Forma e efeitos	Shape and effects
+Arredondamento	Roundness
+Tamanho do desenho	Drawing size
+Brilho na borda	Edge shine
+Sombra do desenho	Drawing shadow
+Todos os ícones	All icons
+Original	Original
+Uma cor	One color
+Sem fundo	None
+Liso	Flat
+Vertical	Vertical
+Diagonal	Diagonal
+Redondo	Radial
+Noite	Night
+Pôr do sol	Sunset
+Oceano	Ocean
+Menta	Mint
+Papel	Paper
+Neon	Neon
+Meu estilo	My style
+Nenhuma	None
+Animação de minimizar e abrir janelas	Minimize and open animation
+Só o wallpaper	Wallpaper only
+Mouse parado 5 s no wallpaper: Dock, barra e ícones da área de trabalho somem	Mouse still for 5 s on the wallpaper: Dock, bar and desktop icons hide

@@ -31,7 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, w};
 
-use crate::animcfg::{self, Effect};
+use crate::animcfg::{self, Effect, Who};
+use crate::style;
 use crate::animprof::{self, Profile};
 use crate::glassprof;
 use crate::config::{self, Module, Slot, Zone as BarZone};
@@ -49,20 +50,24 @@ const ROW: f32 = 60.0;
 /// Linhas mais baixas na página da barra do topo (cabe tudo sem rolagem).
 const ROW_COMPACT: f32 = 48.0;
 const LOOK_PAGE: usize = 1;
-const BAR_PAGE: usize = 3;
-const ANIM_PAGE: usize = 2;
+const ICON_PAGE: usize = 2;
+const BAR_PAGE: usize = 4;
+const ANIM_PAGE: usize = 3;
 /// Editor da animação Bloco: abas + gráfico da curva e prévia ao vivo.
 const EDITOR_H: f32 = 216.0;
 /// Altura do cartão dos temas de ícones e lado de cada amostra.
 const SKINS_H: f32 = 104.0;
 const SKIN_SIDE: f32 = 46.0;
+/// Alturas dos cartões da aba Ícones: apps com a prévia, e símbolos.
+const STUDIO_H: f32 = 148.0;
+const GLYPHS_H: f32 = 104.0;
 /// Timer da prévia ao vivo (~60 quadros/s).
 const PREVIEW_TIMER: usize = 7;
 const CARD_RADIUS: f32 = 10.0;
 
 /// Seções da barra lateral: nome e glifo (Segoe Fluent Icons).
-const PAGES: [(&str, u16); 5] =
-    [("Dock", 0xE71D), ("Aparência", 0xE790), ("Animações", 0xE768), ("Barra do topo", 0xE7F4), ("Geral", 0xE713)];
+const PAGES: [(&str, u16); 6] =
+    [("Dock", 0xE71D), ("Aparência", 0xE790), ("Ícones", 0xE771), ("Animações", 0xE768), ("Barra do topo", 0xE7F4), ("Geral", 0xE713)];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Opt {
@@ -79,14 +84,24 @@ enum Opt {
     Trash,
     TaskbarMode,
     LiquidGlass,
+    /// Cor em edição (ver [`slot`]).
+    Hue,
+    Sat,
+    Lum,
+    /// Estilo próprio dos ícones.
+    StyleOn,
+    StCorner,
+    StSize,
+    StOpacity,
+    StShine,
+    StShadow,
     GlassBlur,
     GlassSat,
     GlassBright,
     TopbarEnabled,
     DockAllMonitors,
     Previews,
-    Anim,
-    /// Editor da animação Bloco (vale para a aba escolhida: abrir ou minimizar).
+        /// Editor da animação Bloco (vale para a aba escolhida: abrir ou minimizar).
     AnimDur,
     AnimRound,
     AnimSquare,
@@ -96,6 +111,7 @@ enum Opt {
     AnimLight,
     GameMode,
     Relief,
+    Rest,
     Clock24,
     ClockSeconds,
     ClockDate,
@@ -114,6 +130,17 @@ enum Act {
     Slider(Opt, f32, f32),
     Effect(Effect),
     Back(config::Back),
+    Who(Who),
+    /// Cor que os controles de matiz, saturação e luz mudam.
+    Ink(Tone),
+    /// Degradê do fundo do dock: 0 sem, 1 com.
+    Fade(usize),
+    /// Aba Ícones: app da lista (0 = todos), fundo, cor do desenho, ponto de partida e símbolo.
+    StTarget(usize),
+    StFill(usize),
+    StInk(usize),
+    StPreset(usize),
+    StGlyph(usize),
     Link,
     /// Procurar / instalar atualização, ou abrir a página do release se falhou.
     Update,
@@ -152,6 +179,12 @@ enum Row {
     Effect(bool),
     /// O que aparece no fundo do dock e dos painéis.
     Back,
+    /// Quem anima as janelas: Lumina, Windows ou ninguém.
+    Who,
+    /// Escolha entre nomes: texto, nomes, o atual e o que cada um faz.
+    Pick(&'static str, Vec<&'static str>, usize, fn(usize) -> Act),
+    /// Cores que dá para editar, cada uma com o nome.
+    Inks(Vec<(Tone, &'static str)>),
     Info(&'static str, String),
     Link(&'static str, &'static str),
     /// Botão numa linha: texto, texto do botão e o que faz.
@@ -173,6 +206,10 @@ enum Block {
     Card(Vec<Row>),
     /// Temas dos ícones, cada um com uma amostra.
     Skins,
+    /// Aba Ícones: apps do dock e a prévia; pontos de partida; símbolos.
+    Studio,
+    StylePresets,
+    Glyphs,
     /// Esquema da barra do topo: as três zonas com os módulos visíveis.
     Preview,
     /// Editor da animação Bloco: curva de velocidade e prévia ao vivo.
@@ -252,6 +289,112 @@ fn with_win<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
 }
 
 /// Controles deslizantes em px (ou %) inteiros: mínimo, máximo, leitura e gravação.
+/// Cor que os controles de matiz, saturação e luz estão mudando.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tone {
+    BackA,
+    BackB,
+    StyleA,
+    StyleB,
+    StyleInk,
+}
+
+/// Estado da edição de cores e da aba Ícones.
+struct Edit {
+    icons: bool,
+    back: Tone,
+    style: Tone,
+    /// Cor e o matiz/saturação/luz de onde ela veio: um cinza não tem matiz para ler de volta.
+    hsl: ([u8; 3], [f32; 3]),
+    /// App em edição (`style::ALL` = todos) e o rascunho, gravado ao soltar o controle.
+    target: String,
+    draft: Option<style::Recipe>,
+}
+
+static EDIT: std::sync::Mutex<Edit> =
+    std::sync::Mutex::new(Edit { icons: false, back: Tone::BackA, style: Tone::StyleA, hsl: ([0; 3], [0.0; 3]), target: String::new(), draft: None });
+
+fn edit() -> std::sync::MutexGuard<'static, Edit> {
+    EDIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn slot() -> Tone {
+    let e = edit();
+    if e.icons { e.style } else { e.back }
+}
+
+/// App em edição na aba Ícones.
+fn target() -> String {
+    let t = edit().target.clone();
+    if t.is_empty() { style::ALL.to_string() } else { t }
+}
+
+fn recipe() -> style::Recipe {
+    if let Some(r) = edit().draft.clone() {
+        return r;
+    }
+    let r = style::get(&target()).or_else(|| style::get(style::ALL)).unwrap_or_default();
+    edit().draft = Some(r.clone());
+    r
+}
+
+/// Muda a receita em edição. `save`: grava, liga e refaz os ícones do dock.
+fn change(save: bool, f: impl FnOnce(&mut style::Recipe)) {
+    let mut r = recipe();
+    f(&mut r);
+    if save {
+        let key = target();
+        style::set(&key, Some(&r));
+        if key == style::ALL {
+            config::set_icon_theme(crate::skin::Skin::Custom);
+        }
+        crate::apply_settings(false);
+    }
+    edit().draft = Some(r);
+}
+
+fn style_on() -> bool {
+    let key = target();
+    if key == style::ALL { config::icon_theme() == crate::skin::Skin::Custom } else { style::get(&key).is_some() }
+}
+
+fn ink_of(s: Tone) -> [u8; 3] {
+    let auto = if crate::light_theme() { [250, 250, 252] } else { [40, 40, 44] };
+    match s {
+        Tone::BackA => config::glass_tint().unwrap_or(auto),
+        Tone::BackB => config::glass_tint2().unwrap_or(auto),
+        Tone::StyleA => recipe().a,
+        Tone::StyleB => recipe().b,
+        Tone::StyleInk => recipe().ink.unwrap_or([255; 3]),
+    }
+}
+
+fn hsl() -> [f32; 3] {
+    let c = ink_of(slot());
+    let e = edit();
+    if e.hsl.0 == c { e.hsl.1 } else { style::to_hsl(c) }
+}
+
+fn set_hsl(v: [f32; 3], save: bool) {
+    let c = style::from_hsl(v);
+    let s = slot();
+    let same = ink_of(s) == c;
+    edit().hsl = (c, v);
+    match s {
+        Tone::BackA | Tone::BackB => {
+            if !same {
+                if s == Tone::BackA { config::set_glass_tint(Some(c)) } else { config::set_glass_tint2(Some(c)) }
+                glass_changed();
+            }
+        }
+        _ => change(save, |r| match s {
+            Tone::StyleA => r.a = c,
+            Tone::StyleB => r.b = c,
+            _ => r.ink = Some(c),
+        }),
+    }
+}
+
 fn px_slider(o: Opt) -> Option<(f32, f32, fn() -> f32, fn(f32))> {
     Some(match o {
         Opt::IconSize => (32.0, 72.0, config::icon_size as fn() -> f32, config::set_icon_size as fn(f32)),
@@ -275,6 +418,14 @@ fn value(o: Opt) -> f32 {
     let p = animprof::get();
     match o {
         Opt::MagnifySize => (config::magnify_scale() - 1.1) / 0.9,
+        Opt::Hue => hsl()[0],
+        Opt::Sat => hsl()[1],
+        Opt::Lum => hsl()[2],
+        Opt::StCorner => recipe().corner / 0.5,
+        Opt::StSize => (recipe().size - 0.3) / 0.7,
+        Opt::StOpacity => recipe().opacity,
+        Opt::StShine => recipe().shine,
+        Opt::StShadow => recipe().shadow,
         Opt::AnimDur => (anim_ms(&p) - 100.0) / 900.0,
         Opt::AnimRound => p.round / 0.5,
         Opt::AnimSquare => p.square,
@@ -304,6 +455,9 @@ fn slider_label(o: Opt) -> String {
         Opt::GlassBlur => format!("{}%", config::glass_blur()),
         Opt::GlassSat => format!("{}%", config::glass_sat()),
         Opt::GlassBright => format!("{:+}", config::glass_bright()),
+        Opt::Hue => format!("{}°", (hsl()[0] * 360.0).round()),
+        Opt::Sat | Opt::Lum | Opt::StCorner | Opt::StOpacity | Opt::StShine | Opt::StShadow => pct(value(o)),
+        Opt::StSize => pct(recipe().size),
         Opt::AnimDur => format!("{} ms", anim_ms(&p).round()),
         Opt::AnimRound => pct(p.round / 0.5),
         Opt::AnimSquare => pct(p.square),
@@ -319,6 +473,28 @@ fn slider_label(o: Opt) -> String {
 /// Muda um controle deslizante e aplica no dock; `reload`: recarrega os ícones (fim do arrasto).
 fn slide(o: Opt, v: f32, reload: bool) {
     let v = v.clamp(0.0, 1.0);
+    match o {
+        Opt::Hue | Opt::Sat | Opt::Lum => {
+            let mut c = hsl();
+            match o {
+                Opt::Hue => c[0] = v.min(0.999),
+                Opt::Sat => c[1] = v,
+                _ => c[2] = v,
+            }
+            return set_hsl(c, reload);
+        }
+        Opt::StCorner | Opt::StSize | Opt::StOpacity | Opt::StShine | Opt::StShadow => {
+            let v = (v * 100.0).round() / 100.0;
+            return change(reload, |r| match o {
+                Opt::StCorner => r.corner = v * 0.5,
+                Opt::StSize => r.size = 0.3 + v * 0.7,
+                Opt::StOpacity => r.opacity = v,
+                Opt::StShine => r.shine = v,
+                _ => r.shadow = v,
+            });
+        }
+        _ => {}
+    }
     // Editor da animação: só o perfil muda (vale na próxima animação); grava no fim do arrasto.
     let mut p = animprof::get();
     let anim = match o {
@@ -412,8 +588,23 @@ fn toggle(o: Opt) {
             crate::apply_settings(false);
             crate::topbar::settings_changed();
         }
+        Opt::StyleOn => {
+            let key = target();
+            if !style_on() {
+                change(true, |_| {});
+            } else {
+                if key == style::ALL {
+                    config::set_icon_theme(crate::skin::Skin::Normal);
+                } else {
+                    style::set(&key, None);
+                    edit().draft = None;
+                }
+                crate::apply_settings(false);
+            }
+        }
         Opt::GameMode => config::set_game_mode(!config::game_mode()),
         Opt::Relief => config::set_relief(!config::relief()),
+        Opt::Rest => config::set_wallpaper_rest(!config::wallpaper_rest()),
         Opt::Downloads => {
             config::set_show_downloads(!config::show_downloads());
             crate::apply_settings(false);
@@ -436,10 +627,6 @@ fn toggle(o: Opt) {
         Opt::Previews => {
             config::set_window_previews(!config::window_previews());
             crate::preview::dismiss();
-        }
-        Opt::Anim => {
-            animcfg::set_enabled(!animcfg::enabled());
-            crate::minimize::config_changed();
         }
         Opt::Clock24 => {
             config::set_clock_24h(!config::clock_24h());
@@ -478,6 +665,14 @@ fn toggle(o: Opt) {
         | Opt::Padding
         | Opt::Gap
         | Opt::Margin
+        | Opt::Hue
+        | Opt::Sat
+        | Opt::Lum
+        | Opt::StCorner
+        | Opt::StSize
+        | Opt::StOpacity
+        | Opt::StShine
+        | Opt::StShadow
         | Opt::GlassBlur
         | Opt::GlassSat
         | Opt::GlassBright
@@ -506,6 +701,38 @@ fn run(act: Act) {
             config::set_back(b);
             crate::apply_settings(false);
             crate::topbar::settings_changed();
+        }
+        Act::Ink(s) => {
+            let mut e = edit();
+            if e.icons { e.style = s } else { e.back = s }
+        }
+        Act::Fade(i) => {
+            // Começa numa cor vizinha, para o degradê já aparecer.
+            let near = || {
+                let [h, s, l] = style::to_hsl(ink_of(Tone::BackA));
+                style::from_hsl([(h + 0.12) % 1.0, s.max(0.45), (l + 0.12).clamp(0.25, 0.8)])
+            };
+            config::set_glass_tint2((i == 1).then(near));
+            edit().back = if i == 1 { Tone::BackB } else { Tone::BackA };
+            glass_changed();
+        }
+        Act::StTarget(i) => {
+            let key = if i == 0 { style::ALL.to_string() } else { crate::dock_apps().get(i - 1).map_or(style::ALL.to_string(), |(s, _)| crate::apps::icon_key(s)) };
+            let mut e = edit();
+            e.target = key;
+            e.draft = None;
+        }
+        Act::StFill(i) => change(true, |r| r.fill = style::Fill::ALL[i]),
+        Act::StInk(i) => {
+            change(true, |r| r.ink = (i == 1).then(|| r.ink.unwrap_or([255; 3])));
+            edit().style = if i == 1 { Tone::StyleInk } else { Tone::StyleA };
+        }
+        // O símbolo escolhido fica.
+        Act::StPreset(i) => change(true, |r| *r = style::Recipe { glyph: r.glyph, ..style::PRESETS[i].1.clone() }),
+        Act::StGlyph(i) => change(true, |r| r.glyph = i.checked_sub(1).map(|i| style::GLYPHS[i])),
+        Act::Who(w) => {
+            animcfg::set_who(w);
+            crate::minimize::config_changed();
         }
         Act::Effect(e) => {
             animcfg::set_effect(e);
@@ -591,6 +818,7 @@ pub fn refresh() {
 
 /// Conteúdo da seção `page`.
 fn blocks(page: usize) -> Vec<Block> {
+    edit().icons = page == ICON_PAGE;
     match page {
         0 => {
             let zoom = config::magnify();
@@ -605,6 +833,7 @@ fn blocks(page: usize) -> Vec<Block> {
                     zoom,
                 ),
                 Row::Toggle(Opt::AutoHide, "Ocultar automaticamente", config::autohide()),
+                Row::ToggleSub(Opt::Rest, "Só o wallpaper", "Mouse parado 5 s no wallpaper: Dock, barra e ícones da área de trabalho somem", config::wallpaper_rest()),
                 Row::Toggle(Opt::Downloads, "Mostrar Downloads", config::show_downloads()),
                 Row::Toggle(Opt::Trash, "Mostrar Lixeira", config::show_trash()),
                 Row::Toggle(Opt::Previews, "Prévia das janelas ao passar o mouse", config::window_previews()),
@@ -638,8 +867,25 @@ fn blocks(page: usize) -> Vec<Block> {
                     blur(Opt::GlassBlur, "Intensidade do desfoque"),
                     blur(Opt::GlassSat, "Saturação do fundo"),
                     blur(Opt::GlassBright, "Brilho do fundo"),
-                    Row::Swatches("Cor do vidro"),
                 ]),
+                Block::Label("Cor do fundo"),
+                Block::Card({
+                    let two = config::glass_tint2().is_some();
+                    let mut inks = vec![(Tone::BackA, "Cor 1")];
+                    if two {
+                        inks.push((Tone::BackB, "Cor 2"));
+                    } else {
+                        edit().back = Tone::BackA;
+                    }
+                    vec![
+                        Row::Swatches("Cores prontas"),
+                        Row::Pick("Degradê", vec!["Sem", "Com"], two as usize, Act::Fade),
+                        Row::Inks(inks),
+                        slider(Opt::Hue, "Matiz"),
+                        slider(Opt::Sat, "Saturação"),
+                        slider(Opt::Lum, "Luz"),
+                    ]
+                }),
                 Block::Label("Predefinições de vidro"),
                 Block::Card({
                     let cur = glassprof::get();
@@ -659,10 +905,66 @@ fn blocks(page: usize) -> Vec<Block> {
                 )]),
             ]
         }
+        ICON_PAGE => {
+            let slider = |o: Opt, t: &'static str, on: bool| Row::Slider(o, t, value(o), slider_label(o), on);
+            let r = recipe();
+            let all = target() == style::ALL;
+            let filled = r.fill != style::Fill::None;
+            let mut inks = Vec::new();
+            if filled {
+                inks.push((Tone::StyleA, "Cor 1"));
+            }
+            if filled && r.fill != style::Fill::Flat {
+                inks.push((Tone::StyleB, "Cor 2"));
+            }
+            if r.ink.is_some() {
+                inks.push((Tone::StyleInk, "Desenho"));
+            }
+            let now = edit().style;
+            if !inks.iter().any(|(s, _)| *s == now) {
+                edit().style = inks.first().map_or(Tone::StyleA, |i| i.0);
+            }
+            let fill = style::Fill::ALL.iter().position(|f| *f == r.fill).unwrap_or(0);
+            let mut out = vec![
+                Block::Studio,
+                Block::Card(vec![Row::ToggleSub(
+                    Opt::StyleOn,
+                    if all { "Usar em todos os ícones" } else { "Estilo próprio neste app" },
+                    "Muda só o desenho no Lumina; os ícones do Windows ficam como estão",
+                    style_on(),
+                )]),
+                Block::Label("Comece por um pronto"),
+                Block::StylePresets,
+            ];
+            if !all {
+                out.push(Block::Label("Símbolo"));
+                out.push(Block::Glyphs);
+            }
+            let mut rows = vec![
+                Row::Pick("Fundo", style::Fill::ALL.map(|f| f.label()).to_vec(), fill, Act::StFill),
+                Row::Pick("Desenho", vec!["Original", "Uma cor"], r.ink.is_some() as usize, Act::StInk),
+            ];
+            let color = !inks.is_empty();
+            if color {
+                rows.push(Row::Inks(inks));
+                rows.extend([slider(Opt::Hue, "Matiz", true), slider(Opt::Sat, "Saturação", true), slider(Opt::Lum, "Luz", true)]);
+            }
+            out.push(Block::Label("Cores"));
+            out.push(Block::Card(rows));
+            out.push(Block::Label("Forma e efeitos"));
+            out.push(Block::Card(vec![
+                slider(Opt::StCorner, "Arredondamento", filled),
+                slider(Opt::StSize, "Tamanho do desenho", true),
+                slider(Opt::StOpacity, "Opacidade do fundo", filled),
+                slider(Opt::StShine, "Brilho na borda", filled),
+                slider(Opt::StShadow, "Sombra do desenho", true),
+            ]));
+            out
+        }
         ANIM_PAGE => {
             let on = animcfg::enabled();
             let mut out = vec![Block::Card(vec![
-                Row::Toggle(Opt::Anim, "Animação ao minimizar janelas", on),
+                Row::Who,
                 Row::Effect(on),
                 Row::ToggleSub(Opt::AnimLight, "Modo leve", "Vidro parado, sem desfoque de movimento e até 60 quadros por segundo: gasta bem menos", config::light_anim()),
             ])];
@@ -836,6 +1138,21 @@ impl Win {
                     y += SKINS_H * s + 16.0 * s;
                     continue;
                 }
+                Block::Studio => {
+                    studio(&mut pm, &mut text, &pal, [cx, y, cw, STUDIO_H * s], s, &mut zones);
+                    y += STUDIO_H * s + 16.0 * s;
+                    continue;
+                }
+                Block::StylePresets => {
+                    style_presets(&mut pm, &mut text, &pal, [cx, y, cw, SKINS_H * s], s, &mut zones);
+                    y += SKINS_H * s + 16.0 * s;
+                    continue;
+                }
+                Block::Glyphs => {
+                    glyphs(&mut pm, &mut text, &pal, [cx, y, cw, GLYPHS_H * s], s, &mut zones);
+                    y += GLYPHS_H * s + 16.0 * s;
+                    continue;
+                }
                 Block::Preview => {
                     preview(&mut pm, &mut text, &pal, [cx, y, cw, 44.0 * s], s);
                     y += 44.0 * s + 16.0 * s;
@@ -851,7 +1168,7 @@ impl Win {
                 }
                 Block::Card(rows) => rows,
             };
-            let rh = if self.page == BAR_PAGE || self.page == ANIM_PAGE { ROW_COMPACT } else { ROW } * s;
+            let rh = if matches!(self.page, BAR_PAGE | ANIM_PAGE | ICON_PAGE) { ROW_COMPACT } else { ROW } * s;
             let card = [cx, y, cw, rows.len() as f32 * rh];
             fill(&mut pm, card, CARD_RADIUS * s, pal.card);
             stroke(&mut pm, [cx + 0.5, y + 0.5, cw - 1.0, card[3] - 1.0], CARD_RADIUS * s - 0.5, pal.card_line, 1.0);
@@ -913,6 +1230,56 @@ impl Win {
                             text(&tr(e.label()), Font::Body, r, center, ink);
                         }
                         text(&tr("Efeito"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, if *on { pal.ink } else { pal.dim });
+                    }
+                    Row::Who => {
+                        let (sw, sh) = (92.0 * s, 30.0 * s);
+                        let x0 = rx - Who::ALL.len() as f32 * sw;
+                        fill(&mut pm, [x0, cy - sh / 2.0, rx - x0, sh], 8.0 * s, pal.control);
+                        for (i, w) in Who::ALL.into_iter().enumerate() {
+                            let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
+                            let selected = w == animcfg::who();
+                            if selected {
+                                fill(&mut pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+                            } else {
+                                zones.push(Zone { r, radius: 8.0 * s, act: Act::Who(w) });
+                            }
+                            text(&tr(w.label()), Font::Body, r, center, if selected { WHITE } else { pal.ink });
+                        }
+                        text(&tr("Animação de minimizar e abrir janelas"), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
+                    }
+                    Row::Pick(t, names, now, act) => {
+                        let sw = if names.len() > 4 { 76.0 } else { 92.0 } * s;
+                        let sh = 30.0 * s;
+                        let x0 = rx - names.len() as f32 * sw;
+                        fill(&mut pm, [x0, cy - sh / 2.0, rx - x0, sh], 8.0 * s, pal.control);
+                        for (i, name) in names.iter().enumerate() {
+                            let r = [x0 + i as f32 * sw, cy - sh / 2.0, sw, sh];
+                            let selected = i == *now;
+                            if selected {
+                                fill(&mut pm, [r[0] + 3.0 * s, r[1] + 3.0 * s, sw - 6.0 * s, sh - 6.0 * s], 6.0 * s, pal.accent);
+                            } else {
+                                zones.push(Zone { r, radius: 8.0 * s, act: act(i) });
+                            }
+                            text(&tr(name), if names.len() > 4 { Font::Small } else { Font::Body }, r, center, if selected { WHITE } else { pal.ink });
+                        }
+                        text(&tr(t), Font::Body, [lx, ry, x0 - lx - 8.0 * s, rh], lead, pal.ink);
+                    }
+                    Row::Inks(slots) => {
+                        let now = slot();
+                        let [r, g, b] = ink_of(now);
+                        text(&format!("{} · #{r:02X}{g:02X}{b:02X}", tr("Cor")), Font::Body, [lx, ry, 150.0 * s, rh], lead, pal.ink);
+                        let (d, cell) = (22.0 * s, 118.0 * s);
+                        let mut x = rx - slots.len() as f32 * cell;
+                        for (sl, name) in slots {
+                            let [r, g, b] = ink_of(*sl);
+                            let chip = [x + 8.0 * s, cy - d / 2.0, d, d];
+                            fill(&mut pm, chip, d / 2.0, [r, g, b, 255]);
+                            let on = *sl == now;
+                            stroke(&mut pm, [chip[0] - 3.0 * s, chip[1] - 3.0 * s, d + 6.0 * s, d + 6.0 * s], (d + 6.0 * s) / 2.0, if on { pal.accent } else { pal.card_line }, if on { 2.0 } else { 1.0 });
+                            text(&tr(name), Font::Body, [chip[0] + d + 9.0 * s, ry, cell - d - 20.0 * s, rh], lead, if on { pal.ink } else { pal.dim });
+                            zones.push(Zone { r: [x, cy - 17.0 * s, cell - 4.0 * s, 34.0 * s], radius: 8.0 * s, act: Act::Ink(*sl) });
+                            x += cell;
+                        }
                     }
                     Row::Back => {
                         let (sw, sh) = (118.0 * s, 30.0 * s);
@@ -1227,6 +1594,185 @@ fn skin_samples(side: i32, light: bool) -> Samples {
         }
     });
     empty()
+}
+
+/// Um app do dock pronto para a prévia: o ícone original e o símbolo dele.
+struct Loaded {
+    raw: Pixmap,
+    thumb: Pixmap,
+    art: Option<crate::skin::Art>,
+}
+
+type Studio = (Vec<String>, Vec<Option<Loaded>>);
+/// Ícones dos apps do dock para a aba Ícones; soltos quando a janela fecha.
+static STUDIO: std::sync::Mutex<Option<Studio>> = std::sync::Mutex::new(None);
+
+/// Pede os ícones que faltam (uma vez por lista) e roda `f` com o que já chegou.
+fn with_studio<R>(sources: Vec<String>, f: impl FnOnce(&[Option<Loaded>]) -> R) -> R {
+    let mut st = STUDIO.lock().unwrap_or_else(|e| e.into_inner());
+    if st.as_ref().is_none_or(|(s, _)| *s != sources) {
+        *st = Some((sources.clone(), sources.iter().map(|_| None).collect()));
+        crate::bg::spawn(move || unsafe {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            for (i, source) in sources.iter().enumerate() {
+                let one = crate::apps::load_icon(source, crate::skin::SOURCE).map(|raw| {
+                    let plain = style::Recipe { fill: style::Fill::None, ink: None, size: 1.0, shadow: 0.0, ..Default::default() };
+                    Loaded { thumb: bgra(style::draw(&raw, None, 48, &plain)), art: crate::skin::Art::of(&raw, false), raw }
+                });
+                let mut st = STUDIO.lock().unwrap_or_else(|e| e.into_inner());
+                match st.as_mut().filter(|(s, _)| *s == sources) {
+                    Some((_, list)) => list[i] = one,
+                    None => break,
+                }
+                drop(st);
+                let _ = PostMessageW(Some(hwnd()), WM_SAMPLES, WPARAM(0), LPARAM(0));
+            }
+            if com.is_ok() {
+                CoUninitialize();
+            }
+        });
+    }
+    f(st.as_ref().map_or(&[], |(_, l)| l.as_slice()))
+}
+
+/// A janela é BGRA; os ícones, RGBA.
+fn bgra(mut p: Pixmap) -> Pixmap {
+    p.data_mut().chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    p
+}
+
+fn studio_apps() -> Vec<(String, String)> {
+    let mut list = crate::dock_apps();
+    if cfg!(test) && list.is_empty() {
+        list = ["explorer.exe", "regedit.exe", r"System32\notepad.exe", r"System32\mspaint.exe", r"System32\cmd.exe"].map(|n| (format!(r"C:\Windows\{n}"), n.to_string())).to_vec();
+    }
+    list.truncate(17);
+    list
+}
+
+fn plate(pm: &mut PixmapMut, pal: &Palette, [x, y, w, h]: [f32; 4], s: f32) {
+    if let Some(p) = rounded_rect(x, y, w, h, CARD_RADIUS * s) {
+        pm.fill_path(&p, &paint(pal.card), tiny_skia::FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(p) = rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, CARD_RADIUS * s - 0.5) {
+        pm.stroke_path(&p, &paint(pal.card_line), &Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
+    }
+}
+
+fn ring(pm: &mut PixmapMut, pal: &Palette, [x, y, w, h]: [f32; 4], r: f32, s: f32) {
+    if let Some(p) = rounded_rect(x, y, w, h, r) {
+        pm.stroke_path(&p, &paint(pal.accent), &Stroke { width: 2.0 * s, ..Default::default() }, Transform::identity(), None);
+    }
+}
+
+fn put(pm: &mut PixmapMut, icon: &Pixmap, x: f32, y: f32, side: f32) {
+    let k = side / icon.width().max(icon.height()) as f32;
+    let q = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    pm.draw_pixmap(0, 0, icon.as_ref(), &q, Transform::from_row(k, 0.0, 0.0, k, x.round(), y.round()), None);
+}
+
+/// Índice, na lista carregada, do app que serve de modelo: o escolhido ou, em todos, o primeiro.
+fn model(apps: &[(String, String)]) -> usize {
+    let t = target();
+    apps.iter().position(|(s, _)| crate::apps::icon_key(s) == t).unwrap_or(1.min(apps.len().saturating_sub(1)))
+}
+
+/// Prévia grande à esquerda e os apps do dock à direita (o primeiro é "todos").
+fn studio(
+    pm: &mut PixmapMut,
+    text: &mut impl FnMut(&str, Font, [f32; 4], DWRITE_TEXT_ALIGNMENT, [f32; 4]),
+    pal: &Palette,
+    [x, y, w, h]: [f32; 4],
+    s: f32,
+    zones: &mut Vec<Zone>,
+) {
+    plate(pm, pal, [x, y, w, h], s);
+    let apps = studio_apps();
+    let (now, all) = (model(&apps), target() == style::ALL);
+    let (side, left) = ((84.0 * s).round(), 150.0 * s);
+    let r = recipe();
+    let name = if all { tr("Todos os ícones") } else { apps.get(now).map(|a| a.1.clone()).unwrap_or_default() };
+    text(&name, Font::Small, [x + 6.0 * s, y + h - 34.0 * s, left - 6.0 * s, 20.0 * s], DWRITE_TEXT_ALIGNMENT_CENTER, pal.ink);
+    let (cell, n) = (42.0 * s, ((w - left - 16.0 * s) / (42.0 * s)).floor().max(1.0) as usize);
+    let at = |i: usize| (x + left + 6.0 * s + (i % n) as f32 * cell, y + 12.0 * s + (i / n) as f32 * cell);
+    with_studio(apps.iter().map(|a| a.0.clone()).collect(), |list| {
+        if let Some(Some(l)) = list.get(now) {
+            put(pm, &bgra(style::draw(&l.raw, l.art.as_ref(), side as i32, &r)), x + (left - side) / 2.0 + 3.0 * s, y + 20.0 * s, side);
+        }
+        for i in 0..=apps.len() {
+            let (cx, cy) = at(i);
+            if cy + cell > y + h {
+                break;
+            }
+            zones.push(Zone { r: [cx, cy, cell - 2.0 * s, cell - 2.0 * s], radius: 8.0 * s, act: Act::StTarget(i) });
+            if i == 0 {
+                text(&String::from_utf16_lossy(&[0xE8A9]), Font::Icon, [cx, cy, cell - 2.0 * s, cell - 2.0 * s], DWRITE_TEXT_ALIGNMENT_CENTER, pal.ink);
+            } else if let Some(Some(l)) = list.get(i - 1) {
+                put(pm, &l.thumb, cx + 6.0 * s, cy + 6.0 * s, 28.0 * s);
+            }
+            if (i == 0) == all && (all || i == now + 1) {
+                ring(pm, pal, [cx + s, cy + s, cell - 4.0 * s, cell - 4.0 * s], 8.0 * s, s);
+            }
+        }
+    });
+}
+
+fn style_presets(
+    pm: &mut PixmapMut,
+    text: &mut impl FnMut(&str, Font, [f32; 4], DWRITE_TEXT_ALIGNMENT, [f32; 4]),
+    pal: &Palette,
+    [x, y, w, h]: [f32; 4],
+    s: f32,
+    zones: &mut Vec<Zone>,
+) {
+    plate(pm, pal, [x, y, w, h], s);
+    let apps = studio_apps();
+    let now = model(&apps);
+    let cur = recipe();
+    let (side, pad) = ((SKIN_SIDE * s).round(), 8.0 * s);
+    let cell = (w - 2.0 * pad) / style::PRESETS.len() as f32;
+    with_studio(apps.into_iter().map(|a| a.0).collect(), |list| {
+        for (i, (name, p)) in style::PRESETS.iter().enumerate() {
+            let r = [x + pad + i as f32 * cell, y + pad, cell, h - 2.0 * pad];
+            let (ix, iy) = ((r[0] + (cell - side) / 2.0).round(), (r[1] + 8.0 * s).round());
+            let p = style::Recipe { glyph: cur.glyph, ..p.clone() };
+            if let Some(Some(l)) = list.get(now) {
+                put(pm, &bgra(style::draw(&l.raw, l.art.as_ref(), side as i32, &p)), ix, iy, side);
+            }
+            if p == cur {
+                ring(pm, pal, [ix - 5.0 * s, iy - 5.0 * s, side + 10.0 * s, side + 10.0 * s], 15.0 * s, s);
+            }
+            zones.push(Zone { r, radius: 8.0 * s, act: Act::StPreset(i) });
+            text(&tr(name), Font::Small, [r[0], iy + side + 7.0 * s, cell, 18.0 * s], DWRITE_TEXT_ALIGNMENT_CENTER, if p == cur { pal.ink } else { pal.dim });
+        }
+    });
+}
+
+/// Símbolos para o lugar do desenho do app; o primeiro volta ao do app.
+fn glyphs(
+    pm: &mut PixmapMut,
+    text: &mut impl FnMut(&str, Font, [f32; 4], DWRITE_TEXT_ALIGNMENT, [f32; 4]),
+    pal: &Palette,
+    [x, y, w, h]: [f32; 4],
+    s: f32,
+    zones: &mut Vec<Zone>,
+) {
+    plate(pm, pal, [x, y, w, h], s);
+    let now = recipe().glyph;
+    let cell = (w - 16.0 * s) / 12.0;
+    for i in 0..=style::GLYPHS.len() {
+        let r = [x + 8.0 * s + (i % 12) as f32 * cell, y + 10.0 * s + (i / 12) as f32 * 42.0 * s, cell, 40.0 * s];
+        let g = i.checked_sub(1).map(|i| style::GLYPHS[i]);
+        match g {
+            Some(g) => text(&String::from_utf16_lossy(&[g]), Font::Icon, r, DWRITE_TEXT_ALIGNMENT_CENTER, pal.ink),
+            None => text("App", Font::Small, r, DWRITE_TEXT_ALIGNMENT_CENTER, pal.ink),
+        }
+        if g == now {
+            ring(pm, pal, [r[0] + 2.0 * s, r[1] + s, r[2] - 4.0 * s, r[3] - 2.0 * s], 8.0 * s, s);
+        }
+        zones.push(Zone { r, radius: 8.0 * s, act: Act::StGlyph(i) });
+    }
 }
 
 /// Cartão com os temas de ícones em `r`: amostra, nome e um anel no que está em uso.
@@ -1795,6 +2341,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), PREVIEW_TIMER);
                 HWND_OPEN.store(0, Ordering::Relaxed);
+                STUDIO.lock().unwrap_or_else(|e| e.into_inner()).take();
+                edit().draft = None;
                 let old = WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
                 drop(old);
                 LRESULT(0)
@@ -1901,6 +2449,30 @@ mod tests {
             let backs = w.zones.iter().filter(|z| matches!(z.act, Act::Back(_))).count();
             assert_eq!(backs, config::Back::ALL.len() - 1);
         });
+        // Aba Ícones (todos e um app só) e Animações.
+        for (name, page, app) in [("icones", ICON_PAGE, None), ("icones_app", ICON_PAGE, Some("notepad.exe")), ("animacoes", ANIM_PAGE, None)] {
+            run(Act::Page(page));
+            edit().target = app.unwrap_or(style::ALL).to_string();
+            edit().draft = app.map(|_| style::Recipe { glyph: Some(0xE82D), ..style::PRESETS[1].1.clone() });
+            with_win(|w| w.redraw());
+            let t = Instant::now();
+            while t.elapsed().as_secs() < 5 && page == ICON_PAGE && !STUDIO.lock().unwrap().as_ref().is_some_and(|(_, l)| l.iter().all(|i| i.is_some())) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for (part, scroll) in [("", 0.0), ("_fim", 9999.0)] {
+                with_win(|w| {
+                    w.scroll = scroll;
+                    let t = Instant::now();
+                    w.redraw();
+                    println!("{name}{part}: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+                    w.scroll = w.scroll.min(w.max_scroll);
+                    w.redraw();
+                    let b = w.buf.as_ref().unwrap();
+                    let px = unsafe { std::slice::from_raw_parts(b.bits, (b.w * b.h * 4) as usize) };
+                    std::fs::write(format!("target/config_{name}{part}.bgra"), px).unwrap();
+                });
+            }
+        }
         unsafe {
             let _ = DestroyWindow(hwnd());
         }

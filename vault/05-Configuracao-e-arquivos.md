@@ -5,7 +5,8 @@ Pasta: `%APPDATA%\Lumina\` (via `apps::config_path()`). Atencao ao shell virtual
 | Arquivo | Conteudo |
 |---|---|
 | `settings.txt` | `chave=valor` (cache em memoria; gravado a cada `set`) - ver chaves abaixo |
-| `animation.txt` | `enabled=1`, `effect=block` (block/genie/scale) |
+| `animation.txt` | `enabled=1`, `effect=block` (block/genie/scale), `none=1` com `enabled=0`: nenhuma, nem a do Windows |
+| `styles.txt` | receitas da aba Icones: `*=...` ou `nome.exe=...` (`style.rs`) |
 | `anim_custom.txt` | perfil do Bloco: `open_ms,min_ms,open_speed,min_speed,round,square,blur,fade,spring` |
 | `anim_presets.txt` | predefinicoes da animacao (`[nome]` + linhas do perfil) |
 | `glass_presets.txt` | predefinicoes do vidro (`[nome]` + `opacity,liquid,blur,sat,bright,tint`) |
@@ -42,3 +43,5 @@ Booleanos: ausente = **ligado** (`flag()`), exceto os que usam `get(...)=="1"` (
 usuario; o conteudo e `need` (pergunta/permissao: barra diz "Preciso da sua atencao" e toca o sino `Notification.Default`) ou `done` (terminou: "Terminei", sem som). Os ganchos (`hooks/attention.js`, veja `hooks/README.md`) criam e apagam; o clique no aviso apaga todos;
 arquivo com mais de 12 h e ignorado e removido. Nao pode ficar no %APPDATA%: Claude e Codex sao pacotes MSIX e o que
 gravam la vai para uma copia privada.
+
+Fundo do dock: `glass_tint` e `glass_tint2` (degrade; `none` = sem). `wallpaper_rest` (padrao 1): descanso do wallpaper.

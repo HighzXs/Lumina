@@ -10,6 +10,10 @@ Linhas aproximadas. Cada arquivo comeca com um comentario `//!` explicando o pro
   tira a placa colorida (`on_plate`) ou usa a silhueta, e poe num quadrado (`tile`). O Minimalista so tem preto e branco: divisas viram linhas
   (`outline`) e os itens do Windows usam a fonte de icones dele (`symbol`; app novo do Windows: acrescentar ali). Roda na thread de icones;
   trocar o tema passa por `main::restyle`. Ver tudo com icones reais: teste ignorado `folha_dos_temas`.
+- `style.rs` - icones criados pelo usuario (aba Icones, tema `custom`): fundo, duas cores, degrade, cor do desenho, forma, sombra e simbolo.
+  Uma receita para todos (`*`) ou por app, em `styles.txt`; mudar chama `REV`, e o dock e o lancador refazem os icones.
+- `rest.rs` - mouse parado 5 s no wallpaper: some o dock, a barra e os icones da area de trabalho daquele monitor. Janelas abertas ficam.
+  `desktop_icons_hidden` em disco faz o vigia devolver os icones se o dock morrer.
 - `iconpick.rs` - "Trocar icone..." do menu do app: escolhe a imagem num processo a parte (`lumina.exe --icon <fonte>`, para as extensoes do Explorer nao ficarem na RAM do dock), copia para `icons\` e grava o `icons.txt`; tambem le a imagem (WIC) como icone. O tema atual vale por cima.
 - `config.rs` - le/grava `settings.txt` (`get/set/flag/number`) e todos os getters das opcoes.
 - `settings.rs` - janela de Configuracoes (paginas Dock, Aparencia, Animacoes, Barra do topo, Geral).

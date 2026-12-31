@@ -454,7 +454,14 @@ fn request_icon(source: &str, size: i32) {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             }
             while let Ok(key) = rx.recv() {
-                let icon = crate::skin::icon(&key.0, key.1, key.2);
+                // O estilo próprio mudou enquanto desenhava: faz de novo com o que vale agora.
+                let icon = loop {
+                    let rev = crate::style::rev();
+                    let icon = crate::skin::icon(&key.0, key.1, key.2);
+                    if rev == crate::style::rev() {
+                        break icon;
+                    }
+                };
                 if let (Some(p), Ok(mut cache)) = (&icon, ICON_CACHE.lock()) {
                     if cache.len() >= ICON_CACHE_MAX {
                         cache.remove(0);

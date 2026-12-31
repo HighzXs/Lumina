@@ -37,6 +37,7 @@ mod perf;
 mod power;
 mod preview;
 mod render;
+mod rest;
 mod screen;
 mod settings;
 mod skin;
@@ -44,6 +45,7 @@ mod slim;
 mod stacks;
 mod status;
 mod still;
+mod style;
 mod taskbar;
 mod tint;
 mod tooltip;
@@ -791,6 +793,10 @@ impl Dock {
         {
             self.last_inside = Some(now);
         }
+        // Mouse parado no wallpaper: sai da frente até ele se mexer.
+        if rest::on(unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) }) && !self.drag.busy() && self.lift_target == 0.0 {
+            self.last_inside = None;
+        }
         // Zoom ligado, mas o cursor já saiu do dock (o WM_MOUSELEAVE pode ter sido ignorado).
         if self.target == 1.0 && !self.drag.busy() && (fullscreen || (!self.tracking && !self.mouse_over())) {
             self.set_hover(0.0);
@@ -1070,6 +1076,7 @@ fn restyle() {
             d.stacks.reload_icons();
             d.redraw();
         });
+        launcher::restyle();
     }
 }
 
@@ -1248,6 +1255,19 @@ fn glass_window(win: (i32, i32, i32, i32), boxed: (i32, i32, i32, i32), room: (i
     let y0 = (by - room.1).min(wy);
     let y1 = (by + bh + room.1).max(wy + wh);
     (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Apps que estão no dock agora (fonte e nome), para a aba Ícones.
+pub fn dock_apps() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    with_docks(|d| {
+        for a in &d.apps {
+            if !out.iter().any(|(s, _)| *s == a.source) {
+                out.push((a.source.clone(), apps::display_name(&a.source)));
+            }
+        }
+    });
+    out
 }
 
 fn with_docks(mut f: impl FnMut(&mut Dock)) {
@@ -1897,6 +1917,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let language_changed = wp.0 == TIMER_REFRESH && i18n::refresh_language();
                 if language_changed {
                     topbar::language_changed();
+                }
+                if wp.0 == TIMER_EDGE {
+                    stall::step("descanso do wallpaper");
+                    rest::tick(|| gamemode::active() || panel::any_open() || preview::is_open() || minimize::busy() || MENU_OPEN.load(Ordering::Relaxed));
                 }
                 with_dock(hwnd, |d| match wp.0 {
                     TIMER_EDGE => {

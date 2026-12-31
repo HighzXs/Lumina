@@ -148,3 +148,7 @@ Medido: 5 a 6,5 ms por fundo (340x420 com 6 cartoes, ou 680x600). Falta medir po
 
 ## Pendente
 Refracao na barra do topo, se o dono quiser.
+
+## Liquid Glass sem o desfoque proprio (2026-12-31)
+`own_blur=0` com a transparencia do Windows ligada dava o modo `Dwm`, que nao se le: sem lente no dock nem no lancador, so brilho.
+Com o Liquid Glass ligado, esse caso agora le a tela (`Live`). O modo leve continua parado.

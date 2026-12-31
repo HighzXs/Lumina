@@ -6,12 +6,12 @@
 //! colorida com um desenho em cima (Discord, Spotify), a placa sai e fica o desenho; senão (Chrome,
 //! pasta) fica a silhueta inteira. O símbolo vai para o meio de um quadrado de cantos redondos.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use tiny_skia::Pixmap;
 
 /// Tamanho em que o ícone é pedido ao Windows para ser convertido.
-const SOURCE: i32 = 256;
+pub const SOURCE: i32 = 256;
 /// Raio dos cantos do quadrado, em fração do lado.
 const CORNER: f32 = 0.235;
 
@@ -32,6 +32,8 @@ pub enum Skin {
     Glass,
     /// O mesmo com desenho escuro, para o Windows no tema claro. Não aparece na lista.
     GlassInk,
+    /// Feito pelo usuário na aba Ícones (`style.rs`).
+    Custom,
 }
 
 impl Skin {
@@ -47,11 +49,12 @@ impl Skin {
             Skin::Minimal => "minimal",
             Skin::Light => "light",
             Skin::Glass | Skin::GlassInk => "glass",
+            Skin::Custom => "custom",
         }
     }
 
     pub fn from_key(key: &str) -> Skin {
-        Skin::ALL.into_iter().find(|s| s.key() == key).unwrap_or(Skin::Normal)
+        Skin::ALL.into_iter().chain([Skin::Custom]).find(|s| s.key() == key).unwrap_or(Skin::Normal)
     }
 
     pub fn label(self) -> &'static str {
@@ -62,6 +65,7 @@ impl Skin {
             Skin::Minimal => "Minimalista",
             Skin::Light => "Claro",
             Skin::Glass | Skin::GlassInk => "Liquid Glass",
+            Skin::Custom => "Meu estilo",
         }
     }
 
@@ -78,17 +82,23 @@ pub fn current() -> Skin {
 
 /// Tema com que os ícones do dock foram pedidos pela última vez.
 static SHOWN: AtomicU8 = AtomicU8::new(u8::MAX);
+static SHOWN_REV: AtomicU32 = AtomicU32::new(0);
 
 /// O tema mudou desde a última pergunta? (A primeira só anota.)
 pub fn changed() -> bool {
     let now = current() as u8;
     let old = SHOWN.swap(now, Ordering::AcqRel);
-    old != now && old != u8::MAX
+    let rev = crate::style::rev();
+    let styled = SHOWN_REV.swap(rev, Ordering::AcqRel) != rev;
+    (old != now || styled) && old != u8::MAX
 }
 
 /// Ícone de `source` já no tema `skin`, para o dock.
 pub fn icon(source: &str, size: i32, skin: Skin) -> Option<Pixmap> {
-    if skin == Skin::Normal {
+    if let Some(icon) = crate::style::icon(source, size, skin == Skin::Custom) {
+        return Some(icon);
+    }
+    if matches!(skin, Skin::Normal | Skin::Custom) {
         return crate::apps::load_icon(source, size);
     }
     if skin == Skin::Minimal
@@ -103,7 +113,7 @@ pub fn icon(source: &str, size: i32, skin: Skin) -> Option<Pixmap> {
 /// Converte um ícone (RGBA pré-multiplicado) para o tema, num quadrado de `size` pixels.
 pub fn dress(icon: &Pixmap, size: i32, skin: Skin) -> Option<Pixmap> {
     match skin {
-        Skin::Normal => Some(icon.clone()),
+        Skin::Normal | Skin::Custom => Some(icon.clone()),
         Skin::Mono => mono(icon, size),
         Skin::Minimal => Some(tile(&Art::of(icon, true)?, size, skin)),
         _ => Some(tile(&Art::of(icon, false)?, size, skin)),
@@ -155,18 +165,18 @@ impl Plane {
 }
 
 /// O símbolo tirado de um ícone: brilho e cobertura (0..1) de cada ponto, sem margens.
-struct Art {
-    w: usize,
-    h: usize,
-    shade: Vec<f32>,
-    cover: Vec<f32>,
+pub struct Art {
+    pub w: usize,
+    pub h: usize,
+    pub shade: Vec<f32>,
+    pub cover: Vec<f32>,
     /// Tamanho no quadrado, em fração do lado.
     fill: f32,
 }
 
 impl Art {
     /// `flat`: só duas cores, sem meio-tom.
-    fn of(icon: &Pixmap, flat: bool) -> Option<Art> {
+    pub fn of(icon: &Pixmap, flat: bool) -> Option<Art> {
         let p = Plane::read(icon);
         if p.w < 4 || p.h < 4 {
             return None;
@@ -376,7 +386,7 @@ fn erode(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 }
 
 /// Média em volta (`r` pixels para cada lado).
-fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+pub fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     both_ways(v, w, h, |a, b| {
         for i in 0..a.len() {
             let part = &a[i.saturating_sub(r)..(i + r + 1).min(a.len())];
@@ -386,7 +396,7 @@ fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 }
 
 /// Muda o tamanho pela média de quem cai em cada pixel (ampliando, mistura os vizinhos).
-fn scale(v: &[f32], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32> {
+pub fn scale(v: &[f32], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32> {
     // Para cada pixel de saída: o primeiro de entrada e o peso de cada um.
     let weights = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
         let k = from as f32 / to as f32;
@@ -416,8 +426,8 @@ fn scale(v: &[f32], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32> {
 }
 
 /// Cobertura de um quadrado de cantos redondos (lado `s`, recuado `inset`) no ponto dado.
-fn rounded(x: f32, y: f32, s: f32, inset: f32) -> f32 {
-    let (half, r) = (s / 2.0 - inset, s * CORNER - inset);
+pub fn rounded(x: f32, y: f32, s: f32, inset: f32, corner: f32) -> f32 {
+    let (half, r) = (s / 2.0 - inset, (s * corner - inset).max(0.0));
     let (qx, qy) = ((x - s / 2.0).abs() - half + r, (y - s / 2.0).abs() - half + r);
     let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
     (0.5 - d).clamp(0.0, 1.0)
@@ -438,12 +448,12 @@ fn tile(art: &Art, size: i32, skin: Skin) -> Pixmap {
     for (i, px) in out.data_mut().chunks_exact_mut(4).enumerate() {
         let (x, y) = (i % n, i / n);
         let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-        let body = rounded(cx, cy, s, 0.0);
+        let body = rounded(cx, cy, s, 0.0, CORNER);
         if body <= 0.0 {
             continue;
         }
         let t = cy / s;
-        let edge = (body - rounded(cx, cy, s, rim)).max(0.0);
+        let edge = (body - rounded(cx, cy, s, rim, CORNER)).max(0.0);
         // A luz da borda é mais forte em cima à esquerda e embaixo à direita, como no dock.
         let shine = edge * (0.25 + 0.75 * ((cx + cy) / s - 1.0).abs().powf(1.2));
         // Cinza e alfa do quadrado, e quanto de branco a borda soma.
@@ -541,6 +551,12 @@ fn fill_bottom(cover: &mut [f32], w: usize, h: usize) {
             cover[i] = 1.0;
         }
     }
+}
+
+/// Um símbolo da fonte de ícones do Windows, pronto para desenhar.
+pub fn glyph_art(code: u16) -> Option<Art> {
+    let (w, h, cover) = glyph_mask(code)?;
+    Art { w, h, shade: vec![1.0; cover.len()], cover, fill: 0.62 }.trim()
 }
 
 /// Um símbolo da fonte de ícones do Windows, grande: largura, altura e cobertura.
@@ -757,8 +773,8 @@ mod tests {
         let m = Metrics::new(1.0);
         let theme = Theme::new(false, None);
         let (w, h) = (1000u32, m.window_height() as u32);
-        let mut sheet = Pixmap::new(w, h * Skin::ALL.len() as u32).unwrap();
-        for (r, look) in Skin::ALL.into_iter().enumerate() {
+        let mut sheet = Pixmap::new(w, h * (Skin::ALL.len() as u32 + 1)).unwrap();
+        for (r, look) in Skin::ALL.into_iter().chain([Skin::Custom]).enumerate() {
             let apps: Vec<crate::apps::App> = list
                 .iter()
                 .map(|s| crate::apps::App {

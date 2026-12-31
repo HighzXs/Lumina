@@ -39,6 +39,8 @@ const WM_UI_JOB: u32 = WM_APP + 5;
 const WM_ANIM_JOB: u32 = WM_APP + 3;
 /// Para a janela do dock: uma animação acabou.
 const WM_ANIM_DONE: u32 = WM_APP + 4;
+/// Para a janela do dock: o botão "_" foi solto (`wParam` = janela); a foto já pode cobrir a janela.
+const WM_COVER: u32 = WM_APP + 6;
 /// Janela e thread da animação de janelas (minimizar/abrir): desenha longe das mensagens do
 /// dock, que no abrir de um app chegam aos montes (antes custavam 10–40 ms por quadro).
 static ANIM_LAYER: AtomicIsize = AtomicIsize::new(0);
@@ -50,6 +52,11 @@ const CLICK_MS: u64 = 6000;
 const TIMER_PENDING: usize = 1;
 /// Prazo para o minimizar acontecer depois da foto (ms).
 const PENDING_MS: u32 = 2000;
+/// Prazo da foto por cima da janela depois de soltar o botão (ms): passou, a janela não minimizou.
+const COVER_MS: u32 = 350;
+const TIMER_COVER: usize = 3;
+/// Janela cujo botão "_" (certeza, não palpite) está apertado.
+static PRESSED: AtomicIsize = AtomicIsize::new(0);
 /// Duração da animação (segundos).
 const DURATION: f32 = 0.5;
 /// Momento do primeiro quadro da animação (um quadro de 60 Hz, em segundos).
@@ -90,6 +97,20 @@ impl Pending {
             Pending::Shot(s) => s.hwnd,
             Pending::Ready(j) => j.hwnd(),
         }
+    }
+
+    /// Mostra a foto onde a janela está (primeiro quadro do minimizar, já na tela).
+    unsafe fn flash(&self) {
+        let (rect, w, h, px) = match self {
+            Pending::Shot(s) => (s.rect, s.w, s.h, &s.px),
+            Pending::Ready(Job::Classic(a)) => (a.shot.rect, a.shot.w, a.shot.h, &a.shot.px),
+            Pending::Ready(Job::Morph(m)) => {
+                let Some(img) = &m.shot else { return };
+                let [l, t, r, b] = m.win.map(|v| v.round() as i32);
+                (RECT { left: l, top: t, right: r, bottom: b }, img.w, img.h, &img.px)
+            }
+        };
+        unsafe { flash(rect, w, h, px) };
     }
 }
 
@@ -246,7 +267,7 @@ pub fn shutdown() {
 pub fn config_changed() {
     // Bloco: a animação nativa de minimizar/restaurar fica desligada enquanto o dock roda
     // (senão as duas aparecem juntas); volta na saída ou se o vigia vir o dock morrer.
-    if block_on() {
+    if native_off() {
         disable_native();
     } else {
         restore_if_idle();
@@ -294,7 +315,19 @@ fn hook_thread() {
 /// Botão esquerdo apertado sobre o "_" de uma janela: pede a foto (o minimizar só vem ao soltar).
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONUP {
+            // O gancho roda antes de o app receber o clique: a foto cobre a janela antes de ela sumir.
+            let win = PRESSED.swap(0, Ordering::Relaxed);
+            if win != 0 {
+                let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+                let root = HWND(win as *mut c_void);
+                if on_min_button(root, pt) == Some(true) {
+                    let _ = PostMessageW(Some(overlay()), WM_COVER, WPARAM(win as usize), LPARAM(0));
+                }
+            }
+        }
         if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONDOWN {
+            PRESSED.store(0, Ordering::Relaxed);
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
             let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
             // Onde foi o clique: a janela que abrir logo depois nasce dali.
@@ -304,20 +337,45 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             CLICK_X.store(pt.x, Ordering::Relaxed);
             CLICK_Y.store(pt.y, Ordering::Relaxed);
             CLICK_AT.store(windows::Win32::System::SystemInformation::GetTickCount64(), Ordering::Relaxed);
-            let lparam = LPARAM((pt.x as u16 as isize) | ((pt.y as u16 as isize) << 16));
-            let mut hit = 0usize;
             if !root.is_invalid()
-                && SendMessageTimeoutW(root, WM_NCHITTEST, WPARAM(0), lparam, SMTO_ABORTIFHUNG, 30, Some(&mut hit)).0 != 0
-                && (hit == HTMINBUTTON as usize
-                    // Explorador do Windows 11 (barra com abas numa janela-filha) responde
-                    // HTCLIENT em cima do "_": a posição dos botões do DWM decide.
-                    || ((hit == HTCAPTION as usize || hit == HTCLIENT as usize) && on_dwm_min_button(root, pt)))
+                && let Some(sure) = on_min_button(root, pt)
             {
+                if sure {
+                    PRESSED.store(root.0 as isize, Ordering::Relaxed);
+                }
                 let _ = PostMessageW(Some(overlay()), WM_CAPTURE, WPARAM(root.0 as usize), LPARAM(0));
             }
         }
         CallNextHookEx(None, code, wp, lp)
     }
+}
+
+/// O ponto está no botão "_"? `Some(true)`: com certeza. `Some(false)`: talvez, porque a janela desenha
+/// os próprios botões (Discord, Spotify) e não diz qual é qual: vale fotografar, não cobrir.
+unsafe fn on_min_button(root: HWND, pt: POINT) -> Option<bool> {
+    unsafe {
+        let lparam = LPARAM((pt.x as u16 as isize) | ((pt.y as u16 as isize) << 16));
+        let mut hit = 0usize;
+        if SendMessageTimeoutW(root, WM_NCHITTEST, WPARAM(0), lparam, SMTO_ABORTIFHUNG, 30, Some(&mut hit)).0 == 0 {
+            return None;
+        }
+        // Explorador do Windows 11 (barra com abas numa janela-filha) responde HTCLIENT em cima do
+        // "_": a posição dos botões do DWM decide.
+        let inside = hit == HTCAPTION as usize || hit == HTCLIENT as usize;
+        if hit == HTMINBUTTON as usize || (inside && on_dwm_min_button(root, pt)) {
+            return Some(true);
+        }
+        let mut r = RECT::default();
+        let boxed = GetWindowLongW(root, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 != 0;
+        (hit == HTCLIENT as usize && boxed && GetWindowRect(root, &mut r).is_ok() && own_buttons(r, pt, GetDpiForWindow(root) as f32 / 96.0)).then_some(false)
+    }
+}
+
+/// Canto de cima à direita, onde ficam os botões desenhados pelo próprio app.
+fn own_buttons(r: RECT, pt: POINT, scale: f32) -> bool {
+    let (dx, dy) = ((r.right - pt.x) as f32 / scale, (pt.y - r.top) as f32 / scale);
+    // Fora o "X", que é o mais à direita.
+    (32.0..150.0).contains(&dx) && (0.0..42.0).contains(&dy)
 }
 
 /// Moldura padrão desenhada pelo DWM: o WM_NCHITTEST mandado de fora às vezes responde
@@ -360,6 +418,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         match msg {
             WM_CAPTURE => capture(HWND(wp.0 as *mut c_void)),
             WM_ANIM_DONE => restore_if_idle(),
+            WM_COVER => cover(HWND(wp.0 as *mut c_void)),
+            WM_TIMER if wp.0 == TIMER_COVER => {
+                // Não minimizou (o app cancelou ou demora): a janela de verdade volta a aparecer.
+                let _ = KillTimer(Some(hwnd), TIMER_COVER);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             WM_TIMER if wp.0 == TIMER_PREHIDE => {
                 let _ = KillTimer(Some(hwnd), TIMER_PREHIDE);
                 if let Some((h, ex)) = PREHIDDEN.take() {
@@ -407,6 +471,21 @@ pub fn capture(hwnd: HWND) {
         PENDING.with(|p| *p.borrow_mut() = pending);
         SetTimer(Some(overlay()), TIMER_PENDING, PENDING_MS, None);
     }
+}
+
+/// Põe a foto pronta por cima da janela, que ainda está lá: quando ela sumir, nada muda na tela.
+fn cover(hwnd: HWND) {
+    if !on() || !block_on() || busy() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    PENDING.with(|p| {
+        if let Some(p) = p.borrow().as_ref().filter(|p| p.hwnd() == hwnd) {
+            unsafe {
+                p.flash();
+                SetTimer(Some(overlay()), TIMER_COVER, COVER_MS, None);
+            }
+        }
+    });
 }
 
 /// PrintWindow com PW_RENDERFULLCONTENT (funciona com Chrome/GPU), recortado sem a borda invisível.
@@ -495,7 +574,7 @@ unsafe fn free_dib(dc: HDC, dib: HBITMAP) {
 }
 
 /// O minimizar começou: se for a janela fotografada, anima.
-unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, at: u32) {
     let pending = PENDING.with(|p| {
         let mut p = p.borrow_mut();
         if p.as_ref().is_some_and(|s| s.hwnd() == hwnd) { p.take() } else { None }
@@ -516,16 +595,22 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i
         }
         None => return,
     };
-    start(pending);
+    // Quanto o aviso demorou a chegar: nesse tempo a janela já sumiu e, sem a foto por cima, nada aparece.
+    let late = unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(at);
+    let covered = unsafe { IsWindowVisible(overlay()) }.as_bool();
+    let t0 = Instant::now();
+    start(pending, covered);
+    crate::log::line(&format!("minimizar: aviso em {late} ms, preparo em {:.0} ms{}", t0.elapsed().as_secs_f32() * 1000.0, if covered { ", foto já cobria a janela" } else { "" }));
 }
 
-fn start(pending: Pending) {
-    // Bloco sem animação pronta (a janela já sumiu): põe a foto na tela na hora, antes de
-    // calcular o destino e montar o resto, para não haver um vão em que nada aparece.
-    if let Pending::Shot(s) = &pending
-        && crate::animcfg::effect() == crate::animcfg::Effect::Block
-    {
-        unsafe { flash(s) };
+fn start(pending: Pending, covered: bool) {
+    unsafe {
+        let _ = KillTimer(Some(overlay()), TIMER_COVER);
+        // A janela já sumiu: a foto vai para a tela antes de calcular o destino (o dock escondido
+        // reaparece nessa hora, e isso leva tempo), para não haver um vão em que nada aparece.
+        if !covered && !busy() && block_on() {
+            pending.flash();
+        }
     }
     // Com `busy()` já verdadeiro o dock aparece (se estiver escondido) ao calcular o destino.
     STARTING.set(true);
@@ -536,19 +621,24 @@ fn start(pending: Pending) {
         Pending::Shot(s) => build(s, target.unwrap_or_else(fallback_target)),
     };
     let Some(anim) = anim else {
+        unsafe {
+            let _ = ShowWindow(overlay(), SW_HIDE);
+        }
         restore_if_idle();
         return;
     };
     send_job(anim);
 }
 
-/// Mostra a foto onde a janela estava (primeiro quadro do minimizar, já na tela).
-unsafe fn flash(s: &Shot) {
+unsafe fn flash(rect: RECT, w: usize, h: usize, px: &[u32]) {
+    if px.len() != w * h {
+        return;
+    }
     unsafe {
-        let Some((dc, dib, bits)) = new_dib(s.w, s.h) else { return };
-        std::slice::from_raw_parts_mut(bits, s.w * s.h).copy_from_slice(&s.px);
-        let size = SIZE { cx: s.w as i32, cy: s.h as i32 };
-        let pos = POINT { x: s.rect.left, y: s.rect.top };
+        let Some((dc, dib, bits)) = new_dib(w, h) else { return };
+        std::slice::from_raw_parts_mut(bits, w * h).copy_from_slice(px);
+        let size = SIZE { cx: w as i32, cy: h as i32 };
+        let pos = POINT { x: rect.left, y: rect.top };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         let _ = UpdateLayeredWindow(overlay(), None, Some(&pos), Some(&size), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
         let _ = SetWindowPos(overlay(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -945,6 +1035,7 @@ fn disable_native() {
 /// Devolve a animação nativa ao valor guardado e apaga o arquivo. Usado também pelo vigia.
 pub fn restore_native() {
     restore_hidden();
+    crate::rest::restore();
     let file = state_file();
     if let Some(v) = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
         set_min_animate(v);
@@ -956,8 +1047,13 @@ fn block_on() -> bool {
     crate::animcfg::enabled() && crate::animcfg::effect() == crate::animcfg::Effect::Block
 }
 
+/// A animação do Windows fica desligada: com a do dock no lugar, ou por escolha ("Nenhuma").
+fn native_off() -> bool {
+    block_on() || crate::animcfg::none()
+}
+
 fn restore_if_idle() {
-    if block_on() {
+    if native_off() {
         return;
     }
     if PENDING.with(|p| p.borrow().is_none()) && JOBS.load(Ordering::Acquire) == 0 {
@@ -2193,6 +2289,17 @@ unsafe fn menu_open(hwnd: HWND) {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    #[test]
+    fn botoes_do_proprio_app_ficam_no_canto() {
+        let r = RECT { left: 100, top: 50, right: 1100, bottom: 700 };
+        let at = |x, y| own_buttons(r, POINT { x, y }, 1.0);
+        assert!(at(1100 - 115, 60), "minimizar largo");
+        assert!(at(1100 - 70, 60), "minimizar estreito (Discord)");
+        assert!(!at(1100 - 15, 60), "fechar");
+        assert!(!at(600, 60) && !at(1100 - 70, 300), "resto da janela");
+    }
+
 
     #[test]
     fn foto_guardada_volta_igual() {
