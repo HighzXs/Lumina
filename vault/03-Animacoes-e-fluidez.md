@@ -111,3 +111,8 @@ Navegador em tela cheia (F11/video) perde a moldura e tambem era pulado: `is_bro
 `render::draw_icon` faz a media dos pixels (um filtro so, parado ou animando); o tiny-skia reduzia 69 para 44 px olhando so os vizinhos
 e serrilhava linha fina. Contraste falso 227 -> 134; custo igual (2,2 ms por quadro). A cor lisa e desenhada no proprio dock
 (`glass::solid`), sem a janela de fundo: ela crescia durante o zoom e o recorte chegava depois, causa provavel do quadrado preto.
+
+## Medir a fluidez do mouse (2026-12-31)
+A linha "mouse no dock" so saia com 5% de perdas ou 50 ms: 1 quadro perdido por segundo ficava calado. Agora sai com qualquer atraso, com
+o que segurou cada um (mensagem, timer, etapa), as paginas buscadas e quantas animacoes lisas vieram antes.
+Descartado: soltar a RAM (`slim.rs`) so soma 0,3 ms ao primeiro desenho (`primeiros_quadros_depois_de_soltar`).

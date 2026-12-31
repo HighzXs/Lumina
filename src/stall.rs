@@ -101,8 +101,42 @@ pub fn start() {
     });
 }
 
-/// Quadros da animação do dock em andamento (zoom do mouse, subir e descer): espera entre um e outro.
-static GAPS: std::sync::Mutex<(Option<std::time::Instant>, Vec<f32>)> = std::sync::Mutex::new((None, Vec::new()));
+/// O serviço mais longo da thread do dock entre um quadro e outro.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    ms: f32,
+    msg: u32,
+    wparam: usize,
+    step: &'static str,
+}
+
+/// Animação do dock em andamento (zoom do mouse, subir e descer).
+struct Run {
+    last: Option<Instant>,
+    /// Espera entre um quadro e outro (ms).
+    gaps: Vec<f32>,
+    /// O que mais demorou em cada espera.
+    works: Vec<Work>,
+    work: Work,
+    /// Páginas de memória que o processo já teve de buscar quando a animação começou.
+    faults: u32,
+    /// Animações lisas desde a última linha no registro.
+    smooth: u32,
+}
+
+static RUN: Mutex<Run> =
+    Mutex::new(Run { last: None, gaps: Vec::new(), works: Vec::new(), work: Work { ms: 0.0, msg: 0, wparam: 0, step: "" }, faults: 0, smooth: 0 });
+
+/// Quando a mensagem atual começou (a marca de [`begin`] só tem milissegundos).
+static WORK_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn page_faults() -> u32 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut c = PROCESS_MEMORY_COUNTERS::default();
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let _ = unsafe { K32GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut c, size) };
+    c.PageFaultCount
+}
 
 /// Hora do último quadro do dock ([`now_ms`]).
 static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -115,44 +149,62 @@ pub fn since_frame() -> Duration {
 /// Um quadro do dock vai ser desenhado agora.
 pub fn dock_frame() {
     LAST_FRAME.store(now_ms(), Ordering::Relaxed);
-    let Ok(mut g) = GAPS.lock() else { return };
-    let now = std::time::Instant::now();
-    if let Some(last) = g.0.replace(now)
-        && g.1.len() < 3600
-    {
-        g.1.push((now - last).as_secs_f32() * 1000.0);
+    let Ok(mut r) = RUN.lock() else { return };
+    let now = Instant::now();
+    let work = std::mem::take(&mut r.work);
+    match r.last.replace(now) {
+        Some(last) if r.gaps.len() < 3600 => {
+            r.gaps.push((now - last).as_secs_f32() * 1000.0);
+            r.works.push(work);
+        }
+        Some(_) => {}
+        None => r.faults = page_faults(),
     }
 }
 
 /// O dock parou de animar: registra se perdeu quadros. Perdas pequenas não passam de [`SLOW_MS`], mas
 /// quem está com o mouse em cima sente.
 pub fn dock_rest() {
-    let Ok(mut g) = GAPS.lock() else { return };
-    if g.0.take().is_none() {
+    let Ok(mut r) = RUN.lock() else { return };
+    if r.last.take().is_none() {
         return;
     }
-    let gaps = std::mem::take(&mut g.1);
-    drop(g);
-    if let Some(text) = lost_frames(&gaps) {
-        crate::log::line(&format!("mouse no dock: {text} | {}", crate::load::snapshot()));
-    }
+    let (gaps, works) = (std::mem::take(&mut r.gaps), std::mem::take(&mut r.works));
+    let Some(text) = lost_frames(&gaps, &works) else {
+        r.smooth += (gaps.len() >= 15) as u32;
+        return;
+    };
+    let (faults, smooth) = (page_faults().wrapping_sub(r.faults), std::mem::take(&mut r.smooth));
+    drop(r);
+    crate::log::line(&format!("mouse no dock: {text}; {faults} páginas buscadas; {smooth} lisas antes | {}", crate::load::snapshot()));
 }
 
-/// Resumo de uma animação que perdeu quadros; `None` = foi lisa. O normal é a espera do meio, seja
-/// qual for a taxa da tela.
-fn lost_frames(gaps: &[f32]) -> Option<String> {
+/// Resumo de uma animação que perdeu quadros, com o que segurou os primeiros; `None` = foi lisa. O
+/// normal é a espera do meio, seja qual for a taxa da tela.
+fn lost_frames(gaps: &[f32], works: &[Work]) -> Option<String> {
     if gaps.len() < 15 {
         return None;
     }
     let mut sorted = gaps.to_vec();
     sorted.sort_by(f32::total_cmp);
     let (usual, worst) = (sorted[sorted.len() / 2], sorted[sorted.len() - 1]);
-    let late = gaps.iter().filter(|g| **g > usual * 1.5).count();
     let total: f32 = gaps.iter().sum();
+    let (mut at, mut late, mut why) = (0.0, 0, String::new());
+    for (i, g) in gaps.iter().enumerate() {
+        at += g;
+        if *g <= usual * 1.5 {
+            continue;
+        }
+        late += 1;
+        if let Some(w) = works.get(i).filter(|_| late <= 6) {
+            let what = if w.msg == 0 { "quadro".into() } else { format!("mensagem {:#x} ({})", w.msg, w.wparam) };
+            why += &format!(" [aos {at:.0}: {g:.0} ms, {what} {:.1} ms {}]", w.ms, w.step);
+        }
+    }
     // Uma espera do meio acima de 25 ms é a animação inteira devagar.
-    (late * 20 >= gaps.len() || worst >= 50.0 || usual > 25.0).then(|| {
+    (late > 0 || usual > 25.0).then(|| {
         let rate = gaps.len() as f32 * 1000.0 / total;
-        format!("{} quadros em {total:.0} ms ({rate:.0}/s), {late} atrasados, pior {worst:.0} ms", gaps.len())
+        format!("{} quadros em {total:.0} ms ({rate:.0}/s), {late} atrasados, pior {worst:.0} ms{why}", gaps.len())
     })
 }
 
@@ -178,6 +230,9 @@ pub fn begin(msg: u32) -> u64 {
     if let Ok(mut s) = STEPS.lock() {
         *s = Steps::NONE;
     }
+    if let Ok(mut t) = WORK_AT.lock() {
+        *t = Some(Instant::now());
+    }
     BUSY_SINCE.store(at, Ordering::Release);
     at
 }
@@ -189,6 +244,20 @@ pub fn end(at: u64, msg: u32, wparam: usize, hwnd: Option<HWND>) {
         return;
     }
     BUSY_SINCE.store(0, Ordering::Release);
+    let ms = WORK_AT.lock().ok().and_then(|t| *t).map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+    if let Ok(mut r) = RUN.lock()
+        && r.last.is_some()
+        && ms > r.work.ms
+    {
+        let step = STEPS
+            .lock()
+            .map(|mut s| {
+                s.next("", now_ms());
+                s.worst.0
+            })
+            .unwrap_or("");
+        r.work = Work { ms, msg, wparam, step };
+    }
     let took = now_ms().saturating_sub(at);
     let stuck = REPORTED.swap(false, Ordering::AcqRel);
     if (took < SLOW_MS || ALIVE.load(Ordering::Acquire)) && !stuck {
@@ -223,17 +292,19 @@ mod tests {
 
     #[test]
     fn so_registra_animacao_que_perdeu_quadros() {
+        let lost = |g: &[f32]| lost_frames(g, &vec![Work::default(); g.len()]);
         let smooth = [16.7f32; 60];
-        assert!(lost_frames(&smooth).is_none());
-        assert!(lost_frames(&[8.3; 60]).is_none(), "tela de 120 Hz");
-        assert!(lost_frames(&[33.0; 5]).is_none(), "curta demais");
-        let mut late = smooth;
-        late[..4].fill(33.0);
-        assert!(lost_frames(&late).unwrap().contains("4 atrasados"));
+        assert!(lost(&smooth).is_none());
+        assert!(lost(&[8.3; 60]).is_none(), "tela de 120 Hz");
+        assert!(lost(&[33.0; 5]).is_none(), "curta demais");
+        assert!(lost(&[33.0; 60]).is_some(), "a 30 quadros/s o tempo todo");
+        // Um só já conta, com o que o segurou.
         let mut one = smooth;
-        one[10] = 80.0;
-        assert!(lost_frames(&one).unwrap().contains("pior 80 ms"));
-        assert!(lost_frames(&[33.0; 60]).is_some(), "a 30 quadros/s o tempo todo");
+        one[10] = 33.0;
+        let mut works = vec![Work::default(); 60];
+        works[10] = Work { ms: 21.0, msg: 0x113, wparam: 2, step: "Lixeira" };
+        let text = lost_frames(&one, &works).unwrap();
+        assert!(text.contains("1 atrasados") && text.contains("mensagem 0x113 (2) 21.0 ms Lixeira"), "{text}");
     }
 
     #[test]

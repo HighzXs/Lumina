@@ -186,4 +186,44 @@ mod tests {
         assert!(icon.is_some());
         assert!(after < full - 40.0);
     }
+
+    /// Quanto custam os primeiros quadros do dock depois de cada etapa. `target/prova/ap` como APPDATA.
+    #[test]
+    #[ignore]
+    fn primeiros_quadros_depois_de_soltar() {
+        use crate::render::{Metrics, Theme, draw, layout};
+        let m = Metrics::new(1.0);
+        let theme = Theme::new(false, None);
+        let apps: Vec<crate::apps::App> = (0..11)
+            .map(|i| {
+                let mut icon = tiny_skia::Pixmap::new(69, 69).unwrap();
+                icon.fill(tiny_skia::Color::from_rgba8(i * 20, 90, 160, 200));
+                crate::apps::App { source: String::new(), key: String::new(), pinned: true, icon: Some(icon), windows: Vec::new(), sep_after: false }
+            })
+            .collect();
+        let refs: Vec<_> = apps.iter().collect();
+        let mut pm = tiny_skia::Pixmap::new(1000, m.window_height() as u32).unwrap();
+        let mut frame = |i: usize| {
+            let slots = layout(refs.len(), &[8], 1000.0, &m, 250.0 + i as f32 * 4.0, 1.0);
+            let t = Instant::now();
+            draw(&mut pm, &slots, &[8], &refs, &m, &theme, 1.0, None);
+            t.elapsed().as_secs_f32() * 1000.0
+        };
+        for i in 0..100 {
+            frame(i);
+        }
+        for (name, cut) in [("sem soltar", None), ("arquivos", Some(Cut::Files)), ("tudo", Some(Cut::All))] {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(300));
+                match cut {
+                    Some(Cut::Files) => release(),
+                    Some(Cut::All) => crate::gamemode::trim(),
+                    None => {}
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let ms: Vec<String> = (0..5).map(|i| format!("{:.1}", frame(i))).collect();
+                println!("{name}: primeiros quadros {} ms", ms.join(" "));
+            }
+        }
+    }
 }
