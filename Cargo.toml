@@ -1,6 +1,6 @@
 [package]
 name = "lumina"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 description = "Dock e barra de menus no estilo do macOS para o Windows 11"
