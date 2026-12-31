@@ -101,3 +101,7 @@ Tirar a animacao do Alt+Tab fez a janela "teleportar". Agora a janela minimizada
 `park_minimized`): volte de onde voltar, ja vem invisivel, o bloco anima e ela aparece no fim. A miniatura do Alt+Tab nao muda (testado).
 Seguranca: `parked_windows` em disco para o vigia devolver se o dock morrer; `on_back` na thread dos ganchos mostra a janela em 0,4 s se
 o dock estiver travado; desligar a animacao, sair ou cortar no jogo devolve todas. Teste: `clique_no_dock_cobre_a_janela`.
+
+### Apps que ainda teleportavam (Claude, Chrome)
+Nao era o tamanho da janela. O Claude ja usa WS_EX_LAYERED e era pulado: `can_fade` aceita se estiver opaco e sem cor transparente.
+O Chrome minimizado sem foto (sem foco) nao era preparado: agora e, e a volta espera a foto. Teste: `maximizada_volta_animada`.

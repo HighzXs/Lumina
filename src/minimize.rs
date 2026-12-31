@@ -680,7 +680,12 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i
         // quando a janela ganhou o foco.
         None if block_on() => {
             let cached = CACHE.lock().ok().and_then(|mut c| if c.as_ref().is_some_and(|c| c.hwnd == hwnd.0 as isize) { c.take() } else { None });
-            let Some((rect, img)) = cached.and_then(|c| Some((c.rect, c.img.open()?))) else { return };
+            let Some((rect, img)) = cached.and_then(|c| Some((c.rect, c.img.open()?))) else {
+                // Sem foto não há animação de sair, mas a volta ainda pode ser animada.
+                TO_PARK.set(hwnd.0 as isize);
+                park_minimized();
+                return;
+            };
             Pending::Shot(Shot { hwnd, w: img.w, h: img.h, px: img.px, rect })
         }
         None => return,
@@ -2193,6 +2198,16 @@ fn read_parked(text: &str) -> Vec<(isize, isize)> {
     text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(h, ex)| Some((h.parse().ok()?, ex.trim().parse().ok()?))).collect()
 }
 
+/// Dá para esconder e devolver só pela opacidade? Alguns apps (Claude) já usam WS_EX_LAYERED: serve se
+/// estiverem opacos e sem cor transparente, que é como `unhide` os devolve.
+fn can_fade(hwnd: HWND, ex: isize) -> bool {
+    if ex as u32 & WS_EX_LAYERED.0 == 0 {
+        return true;
+    }
+    let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.is_ok() && flags == LWA_ALPHA && alpha == 255
+}
+
 fn park_minimized() {
     let hwnd = HWND(TO_PARK.get() as *mut c_void);
     if hwnd.is_invalid() || !on() || !block_on() || !unsafe { IsIconic(hwnd) }.as_bool() {
@@ -2203,7 +2218,7 @@ fn park_minimized() {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let framed = style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0;
-        if !framed || ex as u32 & (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) != 0 {
+        if !framed || ex as u32 & WS_EX_TOOLWINDOW.0 != 0 || !can_fade(hwnd, ex) {
             return;
         }
         let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2541,6 +2556,61 @@ unsafe fn menu_open(hwnd: HWND) {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    /// Maximizada, minimizada sem foto (sem foco) e de app que já usa WS_EX_LAYERED: volta animada e
+    /// termina opaca, com o estilo de antes. `target/prova/ap` como APPDATA.
+    #[test]
+    #[ignore]
+    fn maximizada_volta_animada() {
+        crate::animcfg::set_who(crate::animcfg::Who::Lumina);
+        init();
+        let pump = |ms: u64| unsafe {
+            let t = Instant::now();
+            let mut msg = MSG::default();
+            while t.elapsed().as_millis() < ms as u128 {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut seen = Vec::new();
+        for kind in ["comum", "camada"] {
+            let mut child = std::process::Command::new("python").args(["target/prova/maxi.py", kind]).spawn().unwrap();
+            let mut win = HWND::default();
+            for _ in 0..40 {
+                pump(100);
+                if let Ok(h) = unsafe { FindWindowW(None, w!("maximizada do Lumina")) } {
+                    win = h;
+                    break;
+                }
+            }
+            pump(700);
+            let ex = unsafe { GetWindowLongPtrW(win, GWL_EXSTYLE) };
+            for photo in [true, false] {
+                pump(700);
+                if !photo {
+                    *CACHE.lock().unwrap() = None;
+                    SHOTS.with(|s| s.borrow_mut().clear());
+                }
+                let _ = unsafe { ShowWindow(win, SW_MINIMIZE) };
+                pump(600);
+                let parked = PARKED.lock().unwrap().iter().any(|(h, _)| *h == win.0 as isize);
+                let _ = unsafe { ShowWindow(win, SW_RESTORE) };
+                pump(80);
+                let moving = busy();
+                pump(600);
+                let same = unsafe { GetWindowLongPtrW(win, GWL_EXSTYLE) } == ex && can_fade(win, ex);
+                seen.push((kind, photo, parked, moving, same, unsafe { IsZoomed(win) }.as_bool()));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            pump(200);
+        }
+        shutdown();
+        println!("(tipo, com foto, preparada, animou, devolvida igual, maximizada): {seen:?}");
+        assert!(seen.iter().all(|s| s.2 && s.3 && s.4 && s.5));
+    }
 
     /// O clique no ícone do dock com a janela de outro programa (`target/prova/janela.py`): a foto tem de
     /// cobrir a janela antes de ela sumir. `target/prova/ap` como APPDATA.
@@ -2949,7 +3019,7 @@ pub fn prepare_restore(hwnd: HWND) {
             return;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if ex as u32 & WS_EX_LAYERED.0 != 0 {
+        if !can_fade(hwnd, ex) {
             return;
         }
         if let Some((h, old)) = PREHIDDEN.take() {
