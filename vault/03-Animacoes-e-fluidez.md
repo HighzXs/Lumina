@@ -95,3 +95,9 @@ Discord, Claude e Spotify respondem HTCLIENT em cima do "_": a dock fotografava 
 aprende: clique no canto que terminou em minimizar grava o lugar em `min_buttons.txt` (por .exe); os proximos cobrem. Se cobrir e a
 janela nao minimizar em 350 ms, esquece. A primeira vez em cada app ainda pode piscar.
 No registro, "mouse no dock" tambem sai quando o dock so aparece ou some: nao prova clique nele.
+
+## Volta animada sem piscar (2026-12-31)
+Tirar a animacao do Alt+Tab fez a janela "teleportar". Agora a janela minimizada pela nossa animacao fica transparente (`PARKED`,
+`park_minimized`): volte de onde voltar, ja vem invisivel, o bloco anima e ela aparece no fim. A miniatura do Alt+Tab nao muda (testado).
+Seguranca: `parked_windows` em disco para o vigia devolver se o dock morrer; `on_back` na thread dos ganchos mostra a janela em 0,4 s se
+o dock estiver travado; desligar a animacao, sair ou cortar no jogo devolve todas. Teste: `clique_no_dock_cobre_a_janela`.

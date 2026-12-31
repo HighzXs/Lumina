@@ -273,6 +273,9 @@ pub fn config_changed() {
         restore_if_idle();
     }
     window_hooks(!crate::gamemode::cuts().anim);
+    if !on() || !block_on() {
+        release_parked();
+    }
     if !on() {
         stop_hooks();
     } else if HOOK_THREAD.compare_exchange(0, u32::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -305,7 +308,11 @@ fn hook_thread() {
         let module = GetModuleHandleW(None).ok().map(Into::into);
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
         let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0);
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        let back = SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_back), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+        let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(back);
         for h in [mouse, keys].into_iter().flatten() {
             let _ = UnhookWindowsHookEx(h);
         }
@@ -484,7 +491,10 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     unsafe {
         match msg {
             WM_CAPTURE => capture(HWND(wp.0 as *mut c_void)),
-            WM_ANIM_DONE => restore_if_idle(),
+            WM_ANIM_DONE => {
+                park_minimized();
+                restore_if_idle();
+            }
             WM_COVER => cover(HWND(wp.0 as *mut c_void)),
             WM_TIMER if wp.0 == TIMER_COVER => {
                 // Não minimizou (o app cancelou ou demora): a janela de verdade volta a aparecer.
@@ -680,6 +690,8 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i
     let covered = unsafe { IsWindowVisible(overlay()) }.as_bool();
     let t0 = Instant::now();
     start(pending, covered);
+    TO_PARK.set(hwnd.0 as isize);
+    park_minimized();
     crate::log::line(&format!("minimizar: aviso em {late} ms, preparo em {:.0} ms{}", t0.elapsed().as_secs_f32() * 1000.0, if covered { ", foto já cobria a janela" } else { "" }));
 }
 
@@ -1996,10 +2008,11 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_o
             }
             Some(ex)
         }
+        // Minimizada com a nossa animação: ficou transparente, venha a volta de onde vier (Alt+Tab, dock).
+        _ if !unsafe { IsIconic(hwnd) }.as_bool() => unpark(hwnd),
         _ => None,
     };
-    // Voltou do minimizado sem passar pelo dock (Alt+Tab, o próprio app): o aviso chega com a janela já
-    // na tela. Esconder agora para animar é a piscada: ela aparece, some por 0,2 s e volta.
+    // Voltou do minimizado sem estar transparente: o aviso chega com a janela já na tela. Esconder agora para animar é a piscada: ela aparece, some por 0,2 s e volta.
     if event == EVENT_SYSTEM_MINIMIZEEND && pre.is_none() {
         SHOTS.with(|s| s.borrow_mut().retain(|(h, _)| *h != hwnd.0 as isize));
         cache_later(hwnd);
@@ -2147,8 +2160,118 @@ unsafe fn opens(hwnd: HWND) -> Option<(RECT, isize)> {
     }
 }
 
+// --- Janelas minimizadas transparentes -----------------------------------------------------
+//
+// Quando uma janela volta por fora do dock (Alt+Tab), o aviso chega com ela já na tela, tarde para
+// esconder e animar. Então ela fica transparente enquanto está minimizada: volta invisível, a animação
+// roda e só no fim ela aparece. A miniatura do Alt+Tab não muda.
+
+/// Janelas minimizadas que deixamos transparentes e o estilo original de cada uma.
+static PARKED: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
+/// Prazo para o dock pegar a janela que voltou (ms); travado, a thread dos ganchos a mostra.
+const BACK_MS: u32 = 400;
+
+thread_local! {
+    /// Janela minimizando agora, para ficar transparente assim que estiver minimizada.
+    static TO_PARK: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Cópia em disco de [`PARKED`], para o vigia devolver as janelas se o dock morrer.
+fn parked_file() -> std::path::PathBuf {
+    crate::apps::config_path().with_file_name("parked_windows")
+}
+
+fn save_parked(list: &[(isize, isize)]) -> bool {
+    if list.is_empty() {
+        let _ = std::fs::remove_file(parked_file());
+        return true;
+    }
+    std::fs::write(parked_file(), list.iter().map(|(h, ex)| format!("{h} {ex}\n")).collect::<String>()).is_ok()
+}
+
+fn read_parked(text: &str) -> Vec<(isize, isize)> {
+    text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(h, ex)| Some((h.parse().ok()?, ex.trim().parse().ok()?))).collect()
+}
+
+fn park_minimized() {
+    let hwnd = HWND(TO_PARK.get() as *mut c_void);
+    if hwnd.is_invalid() || !on() || !block_on() || !unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    TO_PARK.set(0);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let framed = style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0;
+        if !framed || ex as u32 & (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) != 0 {
+            return;
+        }
+        let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(h, _)| *h != hwnd.0 as isize && IsWindow(Some(HWND(*h as *mut c_void))).as_bool());
+        list.push((hwnd.0 as isize, ex));
+        // Sem a cópia em disco não esconde: ninguém a devolveria se o dock morresse.
+        let saved = save_parked(&list);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        if !saved || SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_err() {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            list.pop();
+            save_parked(&list);
+        }
+    }
+}
+
+/// Tira `hwnd` da lista (ainda transparente): quem chama anima e mostra, ou só mostra.
+fn unpark(hwnd: HWND) -> Option<isize> {
+    let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = list.iter().position(|(h, _)| *h == hwnd.0 as isize)?;
+    let (_, ex) = list.remove(i);
+    save_parked(&list);
+    // Sem o nosso estilo é outra janela que reaproveitou o número, ou o app já desfez.
+    (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0 != 0).then_some(ex)
+}
+
+/// Mostra todas as que estão transparentes (animação desligada, saída, vigia).
+fn release_parked() {
+    let mut list = std::mem::take(&mut *PARKED.lock().unwrap_or_else(|e| e.into_inner()));
+    list.extend(read_parked(&std::fs::read_to_string(parked_file()).unwrap_or_default()));
+    for (h, ex) in list {
+        let hwnd = HWND(h as *mut c_void);
+        if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0 != 0 {
+            unsafe { unhide(hwnd, ex) };
+        }
+    }
+    let _ = std::fs::remove_file(parked_file());
+}
+
+/// Na thread dos ganchos, que não trava com o dock: uma janela transparente voltou. Se o dock não a
+/// pegar logo, aparece sem animação.
+unsafe extern "system" fn on_back(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(h, _)| *h == hwnd.0 as isize) {
+        unsafe {
+            SetTimer(None, 0, BACK_MS, Some(back_late));
+        }
+    }
+}
+
+unsafe extern "system" fn back_late(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(None, id);
+        let list = PARKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (h, _) in list {
+            let hwnd = HWND(h as *mut c_void);
+            if !IsIconic(hwnd).as_bool()
+                && let Some(ex) = unpark(hwnd)
+            {
+                unhide(hwnd, ex);
+                crate::log::line("voltar: o dock demorou; janela mostrada sem animação");
+            }
+        }
+    }
+}
+
 /// Devolve uma janela que ficou escondida (o dock caiu no meio da animação de abrir).
 fn restore_hidden() {
+    release_parked();
     let file = hidden_file();
     if let Some((h, ex)) = std::fs::read_to_string(&file).ok().and_then(|s| {
         let mut it = s.split_whitespace();
@@ -2494,6 +2617,33 @@ mod bench {
             let _ = unsafe { ShowWindow(win, SW_MINIMIZE) };
             pump(600);
         }
+        // A volta: por fora do dock (Alt+Tab), pelo dock e com o dock travado.
+        let layered = || unsafe { GetWindowLongPtrW(win, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0 != 0;
+        let mut back = Vec::new();
+        for way in 0..3 {
+            pump(300);
+            let hidden = layered();
+            if way == 1 {
+                crate::apps::focus_window(win);
+            } else {
+                unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(win, true) };
+            }
+            if way == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                back.push((hidden, layered()));
+                break;
+            }
+            pump(60);
+            let moving = busy();
+            pump(500);
+            back.push((hidden && moving, layered()));
+            capture(win);
+            cover_now(win);
+            let _ = unsafe { ShowWindow(win, SW_MINIMIZE) };
+            pump(300);
+        }
+        println!("volta (escondida e animou, continuou transparente): {back:?}");
+        assert_eq!(back, [(true, false); 3]);
         println!("botão do app, cobriu: {covered:?}; {}", std::fs::read_to_string(learned_file()).unwrap_or_default());
         let _ = child.kill();
         shutdown();
@@ -2595,6 +2745,11 @@ mod bench {
         assert_eq!(new, 0);
     }
 
+
+    #[test]
+    fn lista_de_transparentes_vai_e_volta() {
+        assert_eq!(read_parked("123 256\nlixo\n77 x\n-5 0\n"), [(123, 256), (-5, 0)]);
+    }
 
     #[test]
     fn botao_aprendido_vale_so_para_ele() {
