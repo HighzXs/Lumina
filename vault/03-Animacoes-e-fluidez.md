@@ -82,3 +82,10 @@ vez de usar a foto velha do foco. O registro diz `minimizar: aviso em N ms, prep
 No clique do icone do dock (`apps::activate`) a foto tambem cobre antes: `cover_now` espera o quadro chegar a tela e so depois minimiza.
 O teste `minimizar_nao_pisca` (ignorado, abre um quadrado rosa por 7 s) filma: 4 de 4 antes, 0 de 4 depois. As threads que desenham o
 bloco subiram de prioridade: com o PC a 97%, os primeiros quadros levavam ate 50 ms.
+
+## Piscada no Alt+Tab (2026-12-31)
+Quem restaura e o Windows: o aviso chega com a janela ja na tela, e esconde-la para animar fazia ela aparecer, sumir (18-38 ms depois)
+e voltar 0,2 s depois. Filmado em 4 de 5. Agora so anima a volta quando foi o dock que restaurou (`prepare_restore` esconde antes);
+no resto ela aparece direto. A foto de reserva a cada troca de foco vem da tela (`screen_shot`), nao do PrintWindow.
+Botoes de minimizar proprios em cima dos apps: descartado (exigiria injetar codigo em cada app; anticheat). O gancho do clique ja faz
+a parte util: a foto entra antes de o app receber o clique.

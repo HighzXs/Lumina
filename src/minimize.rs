@@ -1927,6 +1927,13 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_o
         }
         _ => None,
     };
+    // Voltou do minimizado sem passar pelo dock (Alt+Tab, o próprio app): o aviso chega com a janela já
+    // na tela. Esconder agora para animar é a piscada: ela aparece, some por 0,2 s e volta.
+    if event == EVENT_SYSTEM_MINIMIZEEND && pre.is_none() {
+        SHOTS.with(|s| s.borrow_mut().retain(|(h, _)| *h != hwnd.0 as isize));
+        cache_later(hwnd);
+        return;
+    }
     if !on() || overlay().is_invalid() || busy() || PENDING.with(|p| p.borrow().is_some()) {
         if let Some(ex) = pre {
             unsafe { unhide(hwnd, ex) };
@@ -2096,6 +2103,38 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _:
     cache_later(hwnd);
 }
 
+/// Foto de `hwnd`, que está em foco, copiada da tela: o PrintWindow manda o app se desenhar de novo, e
+/// isso a cada troca de janela pode fazer ele piscar.
+unsafe fn screen_shot(hwnd: HWND) -> Option<Shot> {
+    use windows::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
+    unsafe {
+        let r = frame_rect(hwnd)?;
+        let (sx, sy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (sw, sh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        // Com um pedaço fora da tela, a cópia sairia preta ali.
+        if r.left < sx || r.top < sy || r.right > sx + sw || r.bottom > sy + sh {
+            return snapshot(hwnd);
+        }
+        let (w, h) = ((r.right - r.left) as usize, (r.bottom - r.top) as usize);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (dc, dib, bits) = new_dib(w, h)?;
+        let screen = GetDC(None);
+        let ok = BitBlt(dc, 0, 0, w as i32, h as i32, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+        ReleaseDC(None, screen);
+        let mut px: Vec<u32> = std::slice::from_raw_parts(bits, w * h).iter().map(|c| c | 0xFF00_0000).collect();
+        free_dib(dc, dib);
+        if !ok {
+            return None;
+        }
+        if !IsZoomed(hwnd).as_bool() {
+            round_corners(&mut px, w, h, 8.0 * GetDpiForWindow(hwnd) as f32 / 96.0);
+        }
+        Some(Shot { hwnd, w, h, px, rect: r })
+    }
+}
+
 /// Fotografa `hwnd` daqui a pouco (já desenhada), numa thread, se ainda for a janela em foco.
 fn cache_later(hwnd: HWND) {
     if !block_on() || unsafe { opens(hwnd) }.is_none() {
@@ -2109,7 +2148,7 @@ fn cache_later(hwnd: HWND) {
             if GetForegroundWindow() != h || IsIconic(h).as_bool() {
                 return;
             }
-            let Some(s) = snapshot(h) else { return };
+            let Some(s) = screen_shot(h) else { return };
             let mut img = Kept::new(Img { w: s.w, h: s.h, px: s.px });
             img.shrink();
             if let Ok(mut c) = CACHE.lock() {
